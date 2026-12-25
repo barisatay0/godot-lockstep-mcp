@@ -1,0 +1,105 @@
+extends RefCounted
+## Presses input for the agent: actions of the input map ("jump"), keys ("key:W") and mouse buttons
+## ("mouse:left"). Everything is sent as events, so polled input and input callbacks both see it.
+
+const KEY_PREFIX: String = "key:"
+const MOUSE_PREFIX: String = "mouse:"
+const MOUSE_BUTTONS: Dictionary = {
+	"left": MOUSE_BUTTON_LEFT, "right": MOUSE_BUTTON_RIGHT, "middle": MOUSE_BUTTON_MIDDLE,
+	"wheel_up": MOUSE_BUTTON_WHEEL_UP, "wheel_down": MOUSE_BUTTON_WHEEL_DOWN,
+}
+
+var window: Window
+## How often something other than the agent released a held input, by name.
+var lost: Dictionary = {}
+
+var _held: Dictionary = {}
+
+
+## Why [param input] cannot be pressed, or "".
+func explain_problem(input: String) -> String:
+	if input.begins_with(KEY_PREFIX):
+		if OS.find_keycode_from_string(input.trim_prefix(KEY_PREFIX)) == KEY_NONE:
+			return "unknown key '%s'; use Godot key names such as key:W, key:Space, key:Shift" % input
+	elif input.begins_with(MOUSE_PREFIX):
+		if not MOUSE_BUTTONS.has(input.trim_prefix(MOUSE_PREFIX)):
+			return "unknown mouse button '%s'; known: %s" % [input, ", ".join(MOUSE_BUTTONS.keys())]
+	elif not InputMap.has_action(input):
+		return "unknown action '%s'; known: %s. Raw input: key:W, mouse:left" % [input, ", ".join(_game_actions())]
+	return ""
+
+
+## Makes exactly [param wanted] (name → strength 0..1) the held inputs.
+func hold(wanted: Dictionary) -> void:
+	for input: String in _held.keys():
+		if not wanted.has(input):
+			_send(input, 0.0)
+			_held.erase(input)
+	for input: String in wanted:
+		var strength: float = clampf(float(wanted[input]), 0.0, 1.0)
+		if float(_held.get(input, -1.0)) != strength:
+			_send(input, strength)
+			_held[input] = strength
+	Input.flush_buffered_events()
+
+
+## Presses again what someone else released (a person at the keyboard, the window system).
+func keep_held() -> void:
+	for input: String in _held:
+		if float(_held[input]) > 0.0 and not _is_down(input):
+			lost[input] = int(lost.get(input, 0)) + 1
+			_send(input, float(_held[input]))
+	Input.flush_buffered_events()
+
+
+## Moves the mouse by [param pixels], as a captured mouse would report it.
+func move_mouse(pixels: Vector2) -> void:
+	if pixels.is_zero_approx():
+		return
+	var event: InputEventMouseMotion = InputEventMouseMotion.new()
+	event.position = window.size * 0.5
+	event.global_position = event.position
+	event.relative = pixels
+	event.screen_relative = pixels
+	Input.parse_input_event(event)
+	Input.flush_buffered_events()
+
+
+func _is_down(input: String) -> bool:
+	if input.begins_with(KEY_PREFIX):
+		return Input.is_physical_key_pressed(OS.find_keycode_from_string(input.trim_prefix(KEY_PREFIX)))
+	if input.begins_with(MOUSE_PREFIX):
+		var button: int = MOUSE_BUTTONS[input.trim_prefix(MOUSE_PREFIX)]
+		# The wheel has no pressed state.
+		return button in [MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN] or Input.is_mouse_button_pressed(button)
+	return Input.is_action_pressed(input)
+
+
+func _send(input: String, strength: float) -> void:
+	if input.begins_with(KEY_PREFIX):
+		var key: InputEventKey = InputEventKey.new()
+		key.physical_keycode = OS.find_keycode_from_string(input.trim_prefix(KEY_PREFIX))
+		key.keycode = key.physical_keycode
+		key.pressed = strength > 0.0
+		Input.parse_input_event(key)
+	elif input.begins_with(MOUSE_PREFIX):
+		var button: InputEventMouseButton = InputEventMouseButton.new()
+		button.button_index = MOUSE_BUTTONS[input.trim_prefix(MOUSE_PREFIX)]
+		button.pressed = strength > 0.0
+		button.position = window.size * 0.5
+		button.global_position = button.position
+		Input.parse_input_event(button)
+	else:
+		var action: InputEventAction = InputEventAction.new()
+		action.action = input
+		action.pressed = strength > 0.0
+		action.strength = strength
+		Input.parse_input_event(action)
+
+
+func _game_actions() -> PackedStringArray:
+	var out: PackedStringArray = PackedStringArray()
+	for action: StringName in InputMap.get_actions():
+		if not String(action).begins_with("ui_"):
+			out.append(action)
+	return out

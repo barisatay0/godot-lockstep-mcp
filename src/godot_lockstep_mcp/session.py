@@ -1,0 +1,244 @@
+"""One running game: starts Godot with the bridge, talks to it, and makes sure it ends.
+
+The game connects to us (it opens no port), proves itself with a one-time token and gets its own user://
+folder, so real saves and settings are out of reach.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from .project import GameError, Project, find_godot, find_project, load_project
+
+HOST_SCENE = Path(__file__).resolve().parent / "bridge" / "host.tscn"
+ENV_PREFIX = "GODOT_LOCKSTEP_"
+SHADER_CACHES = ("shader_cache", "vulkan", "metal", "d3d12")
+CONNECT_TIMEOUT_S = 60.0
+QUIT_TIMEOUT_S = 10.0
+IMPORT_TIMEOUT_S = 600.0
+LOG_LINES = 2000
+
+
+def clear_profile(profile: Path) -> None:
+    """Deletes the test profile's saves and settings. Shader caches stay: they only cost time."""
+    for entry in sorted(profile.rglob("*"), reverse=True):  # Children before their folders.
+        if any(part in SHADER_CACHES for part in entry.relative_to(profile).parts):
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            try:
+                entry.rmdir()
+            except OSError:
+                pass  # Still holds a shader cache.
+            continue
+        # Windows lets go of a closed game's files a moment after it ended.
+        for wait_s in (0.1, 0.3, 0.6, 1.0, 2.0, None):
+            try:
+                entry.unlink()
+                break
+            except OSError as error:
+                if wait_s is None:
+                    raise GameError(f"could not clear the test profile: {error}") from error
+                time.sleep(wait_s)
+
+
+def _kill(pid: int) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+class GameSession:
+    def __init__(self, start_folder: Path) -> None:
+        self._start_folder = start_folder
+        self.project = Project(start_folder)
+        self._process: subprocess.Popen[str] | None = None
+        self._socket: socket.socket | None = None
+        self._received = b""
+        self._game_pid = 0
+        self._next_id = 0
+        self._shots = 0
+        self.fps = 60
+        self.log: deque[str] = deque(maxlen=LOG_LINES)
+
+    @property
+    def is_running(self) -> bool:
+        return self._process is not None and self._process.poll() is None and self._socket is not None
+
+    # ── Start and stop ──────────────────────────────────────────────────────
+
+    def start(self, scene: str, *, mode: str = "stepped", renderer: str = "", size: tuple[int, int] = (1280, 720),
+              fresh: bool = False, reimport: bool = False, game_args: list[str] | None = None) -> None:
+        self.stop()
+        self.project = project = load_project(find_project(self._start_folder))
+        scene = project.resolve_scene(scene)
+        godot = find_godot()
+        profile = self._work_dir() / "profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        if fresh:
+            clear_profile(profile)
+        self.log.clear()
+        if reimport:
+            self._import(godot)
+        token = secrets.token_hex(16)
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            command = [str(godot), "--path", str(project.root), "--windowed", "--resolution", f"{size[0]}x{size[1]}",
+                       "--disable-vsync"]
+            if mode == "stepped":
+                command += ["--fixed-fps", str(project.ticks_per_second)]
+            if renderer:
+                command += ["--rendering-method", renderer]
+            command.append(HOST_SCENE.as_posix())
+            if game_args:
+                command += ["--", *game_args]
+            environment = os.environ | {
+                "APPDATA": str(profile), "XDG_DATA_HOME": str(profile), "XDG_CONFIG_HOME": str(profile / "config"),
+                ENV_PREFIX + "PORT": str(listener.getsockname()[1]), ENV_PREFIX + "TOKEN": token,
+                ENV_PREFIX + "MODE": mode, ENV_PREFIX + "SCENE": scene, ENV_PREFIX + "PROBE": project.probe,
+            }
+            self._process = subprocess.Popen(command, cwd=project.root, env=environment, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                             encoding="utf-8", errors="replace")
+            threading.Thread(target=self._read_log, args=(self._process,), daemon=True).start()
+            try:
+                self._accept(listener, token, profile)
+            except GameError:
+                self.stop()
+                raise
+
+    def _import(self, godot: Path) -> None:
+        done = subprocess.run([str(godot), "--headless", "--path", str(self.project.root), "--import"], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                              timeout=IMPORT_TIMEOUT_S)
+        bad = [line for line in (done.stdout + done.stderr).splitlines()
+               if any(mark in line for mark in ("SCRIPT ERROR", "Parse Error", "SHADER ERROR"))]
+        if done.returncode != 0 or bad:
+            raise GameError(f"import failed (exit {done.returncode}):\n" + "\n".join(bad[:20]))
+
+    def _accept(self, listener: socket.socket, token: str, profile: Path) -> None:
+        listener.settimeout(0.25)
+        deadline = time.monotonic() + CONNECT_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self._process is None or self._process.poll() is not None:
+                raise GameError("Godot ended before it was ready:\n" + self.tail(30))
+            if any("Failed to load script" in line and "host.gd" in line for line in list(self.log)):
+                raise GameError("the bridge does not load:\n" + self.tail(30))
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            self._socket, self._received = connection, b""
+            try:
+                hello = self._read_message(5.0)
+            except GameError:
+                hello = {}
+            if secrets.compare_digest(str(hello.get("hello", "")), token):
+                self._game_pid = int(hello.get("pid", 0))
+                user_dir = Path(str(hello.get("user_dir", "")))
+                if not user_dir.resolve().is_relative_to(profile.resolve()):
+                    raise GameError(f"user:// is {user_dir}, outside the test profile; stopped to protect real saves")
+                self.fps = int(hello.get("fps", self.project.ticks_per_second))
+                return
+            connection.close()  # Somebody else on this machine; keep waiting for the game.
+            self._socket = None
+        raise GameError("the game did not connect:\n" + self.tail(30))
+
+    def stop(self) -> None:
+        process, connection = self._process, self._socket
+        if process is not None and process.poll() is None:
+            if connection is not None:
+                try:
+                    self.request("quit", timeout=5.0)
+                except GameError:
+                    pass
+            if self._socket is not None:
+                self._socket.close()
+            try:
+                process.wait(QUIT_TIMEOUT_S if connection is not None else 0.1)
+            except subprocess.TimeoutExpired:
+                # Our own processes only: the console wrapper and the game behind it.
+                for pid in {self._game_pid, process.pid} - {0}:
+                    _kill(pid)
+        elif connection is not None:
+            connection.close()
+        self._process, self._socket, self._game_pid = None, None, 0
+
+    # ── Talking to the game ─────────────────────────────────────────────────
+
+    def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+        """Runs one bridge command; returns {result, errors?}. Raises GameError when it failed."""
+        if not self.is_running or self._socket is None:
+            hint = "\nLast output:\n" + self.tail(20) if self.log else ""
+            raise GameError("the game is not running; use start first" + hint)
+        self._next_id += 1
+        line = json.dumps({"id": self._next_id, "method": method, "params": params or {}})
+        try:
+            self._socket.sendall(line.encode() + b"\n")
+            answer = self._read_message(timeout)
+            while answer.get("id") != self._next_id:  # Late answer to a request that timed out.
+                answer = self._read_message(timeout)
+        except OSError as error:
+            raise GameError(f"the game is gone ({error}):\n{self.tail(30)}") from error
+        if "error" in answer:
+            text = str(answer["error"])
+            if answer.get("errors"):
+                text += "\n" + json.dumps(answer["errors"], ensure_ascii=False, indent=1)
+            raise GameError(text)
+        return answer
+
+    def _read_message(self, timeout: float) -> dict[str, Any]:
+        assert self._socket is not None
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._received:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise GameError(f"no answer from the game within {timeout:.0f} s:\n{self.tail(15)}")
+            self._socket.settimeout(left)
+            try:
+                data = self._socket.recv(65536)
+            except TimeoutError:
+                continue
+            if not data:
+                raise GameError("the game closed the connection:\n" + self.tail(30))
+            self._received += data
+        line, self._received = self._received.split(b"\n", 1)
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise GameError(f"unreadable answer from the game: {error}") from error
+        return message if isinstance(message, dict) else {}
+
+    def _work_dir(self) -> Path:
+        """Outside the project, one per project."""
+        key = hashlib.sha256(str(self.project.root).encode()).hexdigest()[:12]
+        return Path(tempfile.gettempdir()).resolve() / "godot-lockstep-mcp" / f"{self.project.root.name}-{key}"
+
+    def new_shot_path(self, suffix: str) -> Path:
+        folder = self._work_dir() / "shots"
+        folder.mkdir(parents=True, exist_ok=True)
+        self._shots += 1
+        return folder / f"shot_{os.getpid()}_{self._shots:04d}{suffix}"
+
+    # ── Output ──────────────────────────────────────────────────────────────
+
+    def _read_log(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            self.log.append(line.rstrip())
+
+    def tail(self, count: int) -> str:
+        return "\n".join(list(self.log)[-count:])
