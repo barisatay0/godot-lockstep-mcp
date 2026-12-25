@@ -8,14 +8,15 @@ import textwrap
 from pathlib import Path
 from typing import Any, Callable
 
-from .project import GameError
+from .project import MODES, GameError
 from .session import GameSession
 
 MAX_ACT_SECONDS = 600.0
 INSTRUCTIONS = (
     "Plays and inspects a running Godot game. In stepped mode (default) the game is frozen between calls: time "
     "passes only in act, click, eval (while it awaits, or with frames) and perf. Typical loop: start, act with "
-    "'until', read the returned state, take a screenshot when the look matters, stop. Answers list the errors and "
+    "'until', read the returned state, take a screenshot when the look matters, stop. A game that talks to a server "
+    "loses it while frozen: start it in online mode, where time runs on between calls. Answers list the errors and "
     "warnings Godot raised since the previous one under 'errors'. Saves and settings live in a separate test "
     "profile, never the player's own."
 )
@@ -36,8 +37,10 @@ TOOLS: list[dict[str, Any]] = [
     _tool("start", "Start the game (stops a running one) and wait until the scene is open. Returns the game state.", _schema({
         "scene": _TEXT | {"description": "A res:// scene or a short name from godot_lockstep.json. "
                                          "Default: the project's main scene."},
-        "mode": {"enum": ["stepped", "realtime"], "description": "stepped: frozen between calls, one physics tick per frame. "
-                                                                  "realtime: keeps running, a person can play along."},
+        "mode": {"enum": list(MODES), "description": "stepped: frozen between calls, one physics tick per frame. "
+                                                     "online: runs on in real time, for games connected to a server. "
+                                                     "realtime: the same, but a person can play along. "
+                                                     "Default: the project's, else stepped."},
         "renderer": {"enum": ["forward_plus", "mobile", "gl_compatibility"], "description": "Default: the project's."},
         "width": _INT, "height": _INT,
         "speed": _NUMBER | {"description": "Stepped: game seconds per real second, 0 = as fast as possible. Default 2. "
@@ -89,7 +92,8 @@ TOOLS: list[dict[str, Any]] = [
         "path": _TEXT | {"description": "Start node, default /root."}, "depth": _INT | {"description": "Default 3."},
         "filter": _TEXT, "properties": _BOOL | {"description": "Add the script variables of the start node."},
     }), True),
-    _tool("perf", "Frame, GPU, draw call and memory numbers over real, unthrottled frames.", _schema({"frames": _INT | {"description": "Default 300."}})),
+    _tool("perf", "Frame, GPU, draw call and memory numbers over real frames, without VSync and the game's own frame limit. "
+                  "Says so when something else seems to limit the frame rate.", _schema({"frames": _INT | {"description": "Default 300."}})),
     _tool("logs", "Raw Godot output, also after a crash.", _schema({
         "lines": _INT | {"description": "Default 50."}, "filter": _TEXT}), True),
 ]
@@ -103,6 +107,8 @@ def _reply(answer: dict[str, Any]) -> list[dict[str, Any]]:
     body: dict[str, Any] = {"result": answer.get("result")}
     if answer.get("errors"):
         body["errors"] = answer["errors"]
+    if answer.get("note"):
+        body["note"] = answer["note"]
     return [_text(body)]
 
 
@@ -122,11 +128,14 @@ def to_script_body(code: str) -> str:
 
 
 def _start(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
-    session.start(a.get("scene", ""), mode=a.get("mode", "stepped"), renderer=a.get("renderer", ""),
-                  size=(int(a.get("width", 1280)), int(a.get("height", 720))), fresh=bool(a.get("fresh_profile")),
-                  reimport=bool(a.get("reimport")), game_args=a.get("game_args"))
+    size = (int(a.get("width", 1280)), int(a.get("height", 720)))
+    was_new = session.start(a.get("scene", ""), mode=a.get("mode", ""), renderer=a.get("renderer", ""), size=size,
+                            fresh=bool(a.get("fresh_profile")), reimport=bool(a.get("reimport")), game_args=a.get("game_args"))
     try:
-        return _reply(session.request("ready", {"speed": a.get("speed", 2.0)}, timeout=180.0))
+        answer = session.request("ready", {"speed": a.get("speed", 2.0), "window": size}, timeout=180.0)
+        if was_new:
+            answer["note"] = "Godot had never imported this project, so that was done first"
+        return _reply(answer)
     except GameError:
         session.stop()
         raise

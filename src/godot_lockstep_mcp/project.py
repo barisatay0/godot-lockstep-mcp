@@ -10,6 +10,7 @@ from pathlib import Path
 
 CONFIG_NAME = "godot_lockstep.json"
 DEFAULT_TICKS = 60
+MODES = ("stepped", "online", "realtime")
 
 
 class GameError(Exception):
@@ -24,6 +25,13 @@ class Project:
     """Short names for scenes, from godot_lockstep.json."""
     probe: str = ""
     """res:// path of the script that describes this game, from godot_lockstep.json."""
+    mode: str = MODES[0]
+    """How the game runs unless start says otherwise, from godot_lockstep.json."""
+
+    @property
+    def was_imported(self) -> bool:
+        """False in a fresh clone: without Godot's cache no class_name and no texture is known."""
+        return any((self.root / folder / "global_script_class_cache.cfg").is_file() for folder in (".godot", "godot"))
 
     def resolve_scene(self, name: str) -> str:
         """A res:// or uid:// path; empty means the project's main scene."""
@@ -52,10 +60,14 @@ def load_project(root: Path) -> Project:
             config = json.loads((root / CONFIG_NAME).read_text(encoding="utf-8"))
         except json.JSONDecodeError as error:
             raise GameError(f"{CONFIG_NAME} is not valid JSON: {error}") from error
-    scenes, probe = config.get("scenes", {}), config.get("probe", "")
+    if not isinstance(config, dict):
+        raise GameError(f"{CONFIG_NAME} must hold an object")
+    scenes, probe, mode = config.get("scenes", {}), config.get("probe", ""), config.get("mode", MODES[0])
     if not isinstance(scenes, dict) or not isinstance(probe, str):
         raise GameError(f"{CONFIG_NAME}: 'scenes' must be an object and 'probe' a string")
-    return Project(root, int(ticks.group(1)) if ticks else DEFAULT_TICKS, scenes, probe)
+    if mode not in MODES:
+        raise GameError(f"{CONFIG_NAME}: 'mode' must be one of {', '.join(MODES)}")
+    return Project(root, int(ticks.group(1)) if ticks else DEFAULT_TICKS, scenes, probe, str(mode))
 
 
 def find_godot() -> Path:

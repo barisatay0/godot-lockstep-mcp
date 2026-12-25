@@ -3,6 +3,8 @@ extends RefCounted
 ## SubViewports such as the phone.
 
 const MAX_LISTED: int = 150
+## Stands for what is typed into a password field.
+const SECRET_TEXT: String = "••••"
 
 
 static func list_controls(root: Window, only_interactive: bool, needle: String) -> Array[Dictionary]:
@@ -63,8 +65,12 @@ static func is_pressable(control: Control) -> bool:
 
 
 static func text_of(control: Control) -> String:
-	if control is LineEdit and (control as LineEdit).text.is_empty():
-		return (control as LineEdit).placeholder_text
+	if control is LineEdit:
+		var edit: LineEdit = control as LineEdit
+		if edit.text.is_empty():
+			return edit.tr(edit.placeholder_text)
+		if edit.secret:
+			return SECRET_TEXT
 	for property: StringName in [&"text", &"title"]:
 		if property in control:
 			var text: String = str(control.get(property)).strip_edges()
@@ -82,6 +88,9 @@ static func text_of(control: Control) -> String:
 
 
 static func _matches(control: Control, text: String, needle: String) -> bool:
+	# A field that was filled in is still found by its placeholder.
+	if control is LineEdit and control.tr((control as LineEdit).placeholder_text).containsn(needle):
+		return true
 	return text.containsn(needle) or str(control.name).containsn(needle)
 
 

@@ -12,7 +12,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -169,9 +171,36 @@ class HelperTest(unittest.TestCase):
             for scene in ("gone", "nowhere"):
                 with self.assertRaises(GameError):
                     project.resolve_scene(scene)
-            config.write_text("{", encoding="utf-8")
-            with self.assertRaises(GameError):
-                load_project(root)
+            self.assertEqual(project.mode, "stepped")
+            config.write_text('{"mode": "online"}', encoding="utf-8")
+            self.assertEqual(load_project(root).mode, "online")
+            for text in ("{", "[]", '{"mode": "warp"}', '{"mode": []}', '{"scenes": []}'):
+                config.write_text(text, encoding="utf-8")
+                with self.assertRaises(GameError):
+                    load_project(root)
+
+    def test_a_fresh_clone_counts_as_not_imported(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "project.godot").touch()
+            self.assertFalse(load_project(root).was_imported)
+            (root / ".godot").mkdir()
+            self.assertFalse(load_project(root).was_imported)
+            (root / ".godot" / "global_script_class_cache.cfg").touch()
+            self.assertTrue(load_project(root).was_imported)
+
+    def test_import_is_tried_twice_and_script_errors_count_only_when_asked_for(self) -> None:
+        crash, bad, good = (SimpleNamespace(returncode=code, stdout=text, stderr="")
+                            for code, text in ((3, ""), (0, "SCRIPT ERROR: oops"), (0, "")))
+        for results, strict, fails in (([crash, good], True, False), ([crash, crash], False, True),
+                                       ([bad], False, False), ([bad], True, True)):
+            with mock.patch("godot_lockstep_mcp.session.subprocess.run", side_effect=results) as run:
+                if fails:
+                    with self.assertRaises(GameError):
+                        GameSession(DEMO)._import(Path("godot"), strict)
+                else:
+                    GameSession(DEMO)._import(Path("godot"), strict)
+                self.assertEqual(run.call_count, len(results))
 
     def test_clearing_the_profile_keeps_shader_caches(self) -> None:
         with tempfile.TemporaryDirectory() as name:

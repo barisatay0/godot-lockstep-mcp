@@ -81,10 +81,12 @@ class GameSession:
 
     # ── Start and stop ──────────────────────────────────────────────────────
 
-    def start(self, scene: str, *, mode: str = "stepped", renderer: str = "", size: tuple[int, int] = (1280, 720),
-              fresh: bool = False, reimport: bool = False, game_args: list[str] | None = None) -> None:
+    def start(self, scene: str, *, mode: str = "", renderer: str = "", size: tuple[int, int] = (1280, 720),
+              fresh: bool = False, reimport: bool = False, game_args: list[str] | None = None) -> bool:
+        """Starts the game. Returns whether a project that Godot had never seen was imported first."""
         self.stop()
         self.project = project = load_project(find_project(self._start_folder))
+        mode = mode or project.mode
         scene = project.resolve_scene(scene)
         godot = find_godot()
         profile = self._work_dir() / "profile"
@@ -92,8 +94,9 @@ class GameSession:
         if fresh:
             clear_profile(profile)
         self.log.clear()
-        if reimport:
-            self._import(godot)
+        is_new = not project.was_imported
+        if reimport or is_new:
+            self._import(godot, strict=reimport)
         token = secrets.token_hex(16)
         with socket.create_server(("127.0.0.1", 0)) as listener:
             command = [str(godot), "--path", str(project.root), "--windowed", "--resolution", f"{size[0]}x{size[1]}",
@@ -119,14 +122,19 @@ class GameSession:
             except GameError:
                 self.stop()
                 raise
+        return is_new
 
-    def _import(self, godot: Path) -> None:
-        done = subprocess.run([str(godot), "--headless", "--path", str(self.project.root), "--import"], capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
-                              timeout=IMPORT_TIMEOUT_S)
+    def _import(self, godot: Path, strict: bool) -> None:
+        """Runs Godot's import. Script errors only count when strict: the game reports them itself when it starts."""
+        command = [str(godot), "--headless", "--path", str(self.project.root), "--import"]
+        for _attempt in range(2):  # A first import can crash in the engine and work the second time.
+            done = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  stdin=subprocess.DEVNULL, timeout=IMPORT_TIMEOUT_S)
+            if done.returncode == 0:
+                break
         bad = [line for line in (done.stdout + done.stderr).splitlines()
                if any(mark in line for mark in ("SCRIPT ERROR", "Parse Error", "SHADER ERROR"))]
-        if done.returncode != 0 or bad:
+        if done.returncode != 0 or (strict and bad):
             raise GameError(f"import failed (exit {done.returncode}):\n" + "\n".join(bad[:20]))
 
     def _accept(self, listener: socket.socket, token: str, profile: Path) -> None:

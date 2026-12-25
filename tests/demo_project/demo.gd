@@ -1,8 +1,10 @@
 extends Node3D
-## A box that drives forward on "accelerate" or W and turns with a captured mouse, and a button.
+## A box that drives forward on "accelerate" or W and turns with a captured mouse, and a button. Like many
+## games it applies window and frame rate settings of its own when it starts.
 
 const SPEED: float = 6.0
 const DEGREES_PER_PIXEL: float = 0.1
+const MAX_FPS: int = 30
 
 var yaw_deg: float = 0.0
 var ticks: int = 0
@@ -17,6 +19,9 @@ func _enter_tree() -> void:
 
 
 func _ready() -> void:
+	get_window().size = Vector2i(800, 450)
+	Engine.max_fps = MAX_FPS
+	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
 	if _button.pressed.connect(_on_collect) != OK:
 		push_error("not connected")
 
@@ -35,5 +40,5 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _on_collect() -> void:
-	Score.points += 1
+	Score.points += Coin.VALUE
 	Score.save()

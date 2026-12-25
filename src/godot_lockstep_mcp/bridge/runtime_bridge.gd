@@ -5,6 +5,8 @@ extends Node
 ## [b]Stepped mode[/b] (with [code]--fixed-fps[/code] equal to the physics rate): the main thread waits inside
 ## [signal SceneTree.physics_frame] until a command needs frames, then lets exactly that many through. The
 ## game does not move while the agent thinks, and one frame is always one physics tick.
+## [br][b]Online and realtime mode:[/b] the game runs on by itself, because a server on the other end does not
+## wait; a frame is a physics tick here too, however many of them share a rendered frame.
 ## [br][b]Protocol:[/b] one JSON object per line. Request [code]{id, method, params}[/code], answer
 ## [code]{id, result | error, errors}[/code].
 
@@ -22,6 +24,8 @@ const CONNECT_TIMEOUT_MS: int = 5000
 const IDLE_SLEEP_MS: int = 3
 
 var is_stepped: bool = true
+## Nobody but the agent plays: the window leaves the keyboard and mouse to whoever works on this machine.
+var is_unattended: bool = true
 var target_scene: String = ""
 ## Frames per game second.
 var fps: int = 60
@@ -52,7 +56,8 @@ var _default_probe: DefaultProbe = DefaultProbe.new()
 func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	OS.add_logger(_log)
-	is_stepped = _setting("MODE") != "realtime"
+	is_stepped = _setting("MODE") == "stepped"
+	is_unattended = _setting("MODE") != "realtime"
 	fps = Engine.physics_ticks_per_second
 	input.window = get_window()
 	target_scene = _setting("SCENE")
@@ -72,8 +77,7 @@ func _ready() -> void:
 		push_error("Lockstep: the MCP server does not answer")
 		get_tree().quit(1)
 		return
-	if is_stepped:
-		# An agent's game must not take the keyboard from whoever works on this machine.
+	if is_unattended:
 		get_window().unfocusable = true
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	get_window().close_requested.connect(func() -> void: _is_closing = true)
@@ -99,6 +103,17 @@ func release_mouse() -> void:
 	if Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		game_captures_mouse = true
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+
+## Gives the window the size the agent asked for, whatever the game's own settings made of it. Returns
+## whether that changed anything.
+func keep_window(size: Vector2i) -> bool:
+	var window: Window = get_window()
+	if window.mode == Window.MODE_WINDOWED and window.size == size:
+		return false
+	window.mode = Window.MODE_WINDOWED
+	window.size = size
+	return true
 
 
 ## Frames the running command still lets through.
@@ -133,10 +148,10 @@ func _connect_to_server() -> bool:
 ## Start of a frame: the last one is finished and on screen.
 func _on_physics_frame() -> void:
 	# More than one tick in a frame, when the game changed its physics rate.
-	if Engine.get_process_frames() == _last_frame:
+	if is_stepped and Engine.get_process_frames() == _last_frame:
 		return
 	_last_frame = Engine.get_process_frames()
-	if is_stepped and not is_looking:
+	if is_unattended and not is_looking:
 		release_mouse()
 	if _frames_left > 0:
 		_frames_left -= 1

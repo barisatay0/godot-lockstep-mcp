@@ -7,8 +7,10 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -19,8 +21,8 @@ PLAYER = 'scene.get_node("Player")'
 
 
 class Client:
-    def __init__(self) -> None:
-        self.process = subprocess.Popen([sys.executable, "-m", "godot_lockstep_mcp", "--project", str(DEMO)],
+    def __init__(self, project: Path) -> None:
+        self.process = subprocess.Popen([sys.executable, "-m", "godot_lockstep_mcp", "--project", str(project)],
                                         env=os.environ | {"PYTHONPATH": str(REPO / "src")}, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self._id = 0
@@ -66,14 +68,21 @@ def main() -> int:
     def value(expression: str) -> Any:
         return client.tool("eval", expression=expression).get("result", {}).get("value")
 
-    before_files = {path: path.read_bytes() for path in DEMO.rglob("*") if path.is_file() and ".godot" not in path.parts}
-    client = Client()
+    # A copy that Godot has never seen, like a fresh clone.
+    project = Path(tempfile.gettempdir()).resolve() / "godot-lockstep-mcp" / "live-check"
+    if project.exists():
+        shutil.rmtree(project)
+    shutil.copytree(DEMO, project, ignore=shutil.ignore_patterns(".godot", "*.uid"))
+    before_files = {path: path.read_bytes() for path in project.rglob("*") if path.is_file()}
+    client = Client(project)
     try:
         started = client.tool("start", fresh_profile=True)
         check("the main scene opens without errors", "failed" not in started and "errors" not in started)
         if "failed" in started:
             print(started["failed"])
             return 1
+        check("a project Godot has never seen is imported first", "imported" in started.get("note", ""))
+        check("the window has the size asked for, not the game's", value("[root.size.x, root.size.y]") == [1280, 720])
         check("the default state finds the player", "Player" in started["result"].get("player", {}).get("path", ""))
         check("the test profile starts empty", value("Score.has_save()") is False)
 
@@ -108,6 +117,10 @@ def main() -> int:
         client.tool("click", target="Your name", text="Ada")
         check("click can type", value('scene.get_node("Ui/Name").text') == "Ada")
 
+        client.tool("eval", code='scene.get_node("Ui/Name").secret = true')
+        listed = client.tool("ui", filter="Your name")["result"]
+        check("a password is not shown, and its field is still found", len(listed) == 1 and "Ada" not in str(listed))
+
         shot = client.tool("screenshot", max_width=640)
         check("the screenshot is a JPEG", shot["image"][:2] == b"\xff\xd8" and shot["result"]["image_size"][0] == 640)
         if len(sys.argv) > 1:
@@ -124,6 +137,23 @@ def main() -> int:
         perf = client.tool("perf", frames=60)["result"]
         check("perf measures", perf["frame_ms"]["p50"] > 0 and perf["draw_calls"]["p50"] > 0)
 
+        again = client.tool("start", mode="online")
+        check("a known project is not imported again", "note" not in again)
+        ticks = value("scene.ticks")
+        time.sleep(1.0)
+        check("online keeps running between calls", value("scene.ticks") - ticks > 60)
+        check("online leaves keyboard and mouse alone",
+              value("root.unfocusable and Input.mouse_mode == Input.MOUSE_MODE_VISIBLE") is True)
+        began, ticks = time.monotonic(), value("scene.ticks")
+        client.tool("act", steps=[{"seconds": 2, "hold": {"accelerate": 1}}])
+        check("2 s online are 240 ticks and 2 real seconds, although the game draws only 30 frames per second",
+              240 <= value("scene.ticks") - ticks <= 270 and 1.8 < time.monotonic() - began < 2.6)
+        client.tool("act", steps=[{"seconds": 0.5, "look": [300, 0]}])
+        check("mouse look works online", abs(value("scene.yaw_deg") - 30.0) < 0.01)
+        perf = client.tool("perf", frames=60)["result"]
+        check("perf ignores the game's frame limit", perf["frame_ms"]["p50"] < 25.0)
+        check("perf puts the game's limits back", value("[Engine.max_fps, DisplayServer.window_get_vsync_mode()]") == [30, 1])
+
         client.tool("start", mode="realtime")
         check("the test profile survives a restart", value("Score.has_save()") is True)
         ticks = value("scene.ticks")
@@ -133,8 +163,10 @@ def main() -> int:
         check("a stopped game says so", "not running" in client.tool("state").get("failed", ""))
     finally:
         client.close()
-    after_files = {path: path.read_bytes() for path in DEMO.rglob("*") if path.is_file() and ".godot" not in path.parts}
-    check("the project's files are untouched", after_files == before_files)
+    check("the project's files are untouched", all(path.read_bytes() == was for path, was in before_files.items()))
+    new = {path for path in project.rglob("*") if path.is_file() and ".godot" not in path.parts} - set(before_files)
+    check("nothing but Godot's own .uid files is added", all(path.suffix == ".uid" for path in new))
+    shutil.rmtree(project, ignore_errors=True)
     print("LIVE CHECK " + ("PASSED" if not failures else f"FAILED: {failures}"))
     return 1 if failures else 0
 

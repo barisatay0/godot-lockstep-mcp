@@ -10,6 +10,10 @@ const NodeInspector = preload("node_inspector.gd")
 
 const MAX_SAMPLES: int = 60
 const PRESS_FRAMES: int = 3
+const WARM_UP_FRAMES: int = 10
+## A frame rate looks limited when p5 to p95 lie this close together and the work fills less than this much.
+const LIMITED_SPREAD: float = 0.05
+const LIMITED_WORK: float = 0.6
 const JPEG_QUALITY: float = 0.85
 
 var bridge: RuntimeBridge
@@ -55,7 +59,12 @@ func _wait_for_scene(params: Dictionary) -> Dictionary:
 	bridge.on_frame = Callable()
 	if not bool(opened.call()):
 		return {"error": "the scene %s did not open" % wanted}
+	var size: Array = params.get("window", [])
+	var wanted_size: Vector2i = Vector2i(int(size[0]), int(size[1])) if size.size() == 2 else bridge.get_window().size
+	bridge.keep_window(wanted_size)
 	await bridge.advance(int(params.get("settle_frames", 30)))
+	if bridge.keep_window(wanted_size):  # The game applied its own window settings late.
+		await bridge.advance(PRESS_FRAMES)
 	return {"result": _snapshot()}
 
 
@@ -219,7 +228,7 @@ func _eval(params: Dictionary) -> Dictionary:
 	return {"result": {"value": JsonValues.encode(value)}}
 
 
-## Real frame times over game frames, unthrottled.
+## Real frame times, without VSync and the game's own frame limit.
 func _measure(params: Dictionary) -> Dictionary:
 	var frames: int = maxi(int(params.get("frames", 300)), 10)
 	var viewport: RID = bridge.get_viewport().get_viewport_rid()
@@ -228,12 +237,19 @@ func _measure(params: Dictionary) -> Dictionary:
 	var render_cpu_ms: Array[float] = []
 	var draws: Array[float] = []
 	var last_usec: Array[int] = [0]
+	var seen: Array[int] = [0]
 	var speed: float = bridge.speed
+	var max_fps: int = Engine.max_fps
+	var vsync: DisplayServer.VSyncMode = DisplayServer.window_get_vsync_mode()
 	bridge.speed = 0.0
-	bridge.on_frame = func() -> bool:
+	Engine.max_fps = 0
+	if vsync != DisplayServer.VSYNC_DISABLED:
+		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+	var sample: Callable = func() -> bool:
 		var now: int = Time.get_ticks_usec()
-		# The first frames still carry the old frame limit.
-		if bridge.get_frames_left() < frames:
+		seen[0] += 1
+		# The first frames still carry the old limits.
+		if seen[0] > WARM_UP_FRAMES:
 			wall_ms.append((now - last_usec[0]) / 1000.0)
 			gpu_ms.append(RenderingServer.viewport_get_measured_render_time_gpu(viewport))
 			render_cpu_ms.append(RenderingServer.viewport_get_measured_render_time_cpu(viewport)
@@ -241,9 +257,18 @@ func _measure(params: Dictionary) -> Dictionary:
 			draws.append(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
 		last_usec[0] = now
 		return false
-	await bridge.advance(frames + PRESS_FRAMES)
+	if bridge.is_stepped:
+		bridge.on_frame = sample
+		await bridge.advance(frames + WARM_UP_FRAMES)
+	else:
+		for _frame: int in frames + WARM_UP_FRAMES:
+			await bridge.get_tree().process_frame
+			sample.call()
 	bridge.speed = speed
-	return {"result": {
+	Engine.max_fps = max_fps
+	if vsync != DisplayServer.VSYNC_DISABLED:
+		DisplayServer.window_set_vsync_mode(vsync)
+	var result: Dictionary = {
 		"renderer": RenderingServer.get_current_rendering_method(),
 		"window": bridge.get_window().size,
 		"frame_ms": _spread(wall_ms),
@@ -255,10 +280,21 @@ func _measure(params: Dictionary) -> Dictionary:
 		"orphan_nodes": Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT),
 		"static_memory_mb": Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0,
 		"video_memory_mb": Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0,
-	}}
+	}
+	if _looks_limited(result["frame_ms"], result["gpu_ms"], result["render_cpu_ms"]):
+		result["warning"] = ("frame_ms looks held to a fixed rate from outside the game (graphics driver, overlay or "
+				+ "frame limiter), so it does not show what the game costs; gpu_ms and render_cpu_ms still do")
+	return {"result": result}
+
+
+## Frames that are all equally long although the work in them takes far less.
+func _looks_limited(frame: Dictionary, gpu: Dictionary, render_cpu: Dictionary) -> bool:
+	var typical: float = frame["p50"]
+	return float(frame["p95"]) - float(frame["p5"]) < typical * LIMITED_SPREAD \
+			and maxf(float(gpu["p50"]), float(render_cpu["p50"])) < typical * LIMITED_WORK
 
 
 func _spread(values: Array[float]) -> Dictionary:
 	values.sort()
 	var last: int = values.size() - 1
-	return {"p50": values[last / 2], "p95": values[int(last * 0.95)], "p99": values[int(last * 0.99)], "max": values[last]}
+	return {"p5": values[int(last * 0.05)], "p50": values[last / 2], "p95": values[int(last * 0.95)], "p99": values[int(last * 0.99)], "max": values[last]}
