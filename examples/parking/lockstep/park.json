@@ -1,0 +1,84 @@
+{
+  "format": 1,
+  "about": "Starts the game, changes into the free bay and stops there.",
+  "start": {},
+  "steps": [
+    {
+      "act": {
+        "steps": [
+          {
+            "click": "Your name",
+            "text": "Ada"
+          },
+          {
+            "click": "Start"
+          },
+          {
+            "hold": {
+              "throttle": 1
+            },
+            "until": "scene.car.position.z < -6",
+            "seconds": 5
+          }
+        ]
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "until": "scene.car.position.z < -12",
+            "seconds": 5
+          },
+          {
+            "hold": {
+              "throttle": 0.1,
+              "right": 0.4
+            },
+            "seconds": 1.05
+          },
+          {
+            "hold": {
+              "throttle": 0.1,
+              "left": 0.4
+            },
+            "seconds": 1.05
+          },
+          {
+            "hold": {
+              "throttle": 0.1
+            },
+            "until": "scene.car.position.z < -25.4",
+            "seconds": 5
+          }
+        ]
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "hold": {
+              "brake": 1
+            },
+            "until": "scene.is_parked",
+            "seconds": 3
+          }
+        ]
+      }
+    },
+    {
+      "check": {
+        "name": "the car stands inside the bay",
+        "expression": "scene.is_in_bay() and scene.car.speed == 0",
+        "show": "scene.car.position"
+      }
+    },
+    {
+      "check": {
+        "name": "nothing was touched",
+        "expression": "scene.crashes == 0"
+      }
+    }
+  ]
+}

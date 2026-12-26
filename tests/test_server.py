@@ -60,6 +60,10 @@ def connected_session(test: unittest.TestCase, answers: list[Any]) -> tuple[Game
     return session, seen
 
 
+# Windows sometimes loses a local connection attempt; socketpair() would wait for it forever.
+socket.setdefaulttimeout(10.0)
+
+
 class ProtocolTest(unittest.TestCase):
     def ask(self, *messages: Any) -> list[dict[str, Any]]:
         sink = io.StringIO()
@@ -101,6 +105,26 @@ class GameConnectionTest(unittest.TestCase):
                                                      "until": "true"})
         self.assertEqual([step["frames"] for step in seen[0]["params"]["steps"]], [90, 6])
         self.assertEqual(json.loads(reply[0]["text"])["errors"][0]["message"], "boom")
+
+    def test_act_steps_can_click_and_wait(self) -> None:
+        session, seen = connected_session(self, [{"result": {}}])
+        tools.call_tool(session, "act", {"steps": [{"click": "Play", "within": 2}, {"text": "Ada"}, {"until": "won", "seconds": 3}]})
+        self.assertEqual(seen[0]["params"]["steps"], [
+            {"click": "Play", "frames": 21, "within_frames": 120}, {"text": "Ada", "frames": 6}, {"until": "won", "frames": 180}])
+        for steps in ([{"clik": "Play"}], ["Play"]):
+            with self.assertRaisesRegex(GameError, "step 1"):
+                tools.call_tool(session, "act", {"steps": steps})
+
+    def test_lines_are_not_wrapped_in_json(self) -> None:
+        session, _ = connected_session(self, [{"result": {"controls": ['#1 Button "Play"', "#2 Label"], "canvas": [1, 2]},
+                                               "errors": [{"message": "boom"}]}])
+        lines = tools.call_tool(session, "ui", {})[0]["text"].splitlines()
+        self.assertEqual(lines[:2], ['#1 Button "Play"', "#2 Label"])
+        self.assertEqual(json.loads(lines[2]), {"canvas": [1, 2], "errors": [{"message": "boom"}]})
+
+    def test_what_is_for_the_recorder_does_not_reach_the_agent(self) -> None:
+        session, _ = connected_session(self, [{"result": {"hit": "x"}, "record": {"click": "Play"}}])
+        self.assertEqual(json.loads(tools.call_tool(session, "click", {"target": "#1"})[0]["text"]), {"result": {"hit": "x"}})
 
     def test_too_long_act_is_refused(self) -> None:
         session, seen = connected_session(self, [])

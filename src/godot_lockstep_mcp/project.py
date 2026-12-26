@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 CONFIG_NAME = "godot_lockstep.json"
 DEFAULT_TICKS = 60
@@ -15,6 +17,11 @@ MODES = ("stepped", "online", "realtime")
 
 class GameError(Exception):
     """Something the agent should read and can act on."""
+
+    def __init__(self, message: str, record: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.record = record or {}
+        """What the bridge has for the scenario recorder, although the command failed."""
 
 
 @dataclass(frozen=True)
@@ -79,11 +86,40 @@ def find_godot() -> Path:
     for name in ("godot", "godot4"):
         if found := shutil.which(name):
             return Path(found)
-    candidates = [Path("/Applications/Godot.app/Contents/MacOS/Godot")]
-    if local := os.environ.get("LOCALAPPDATA"):
-        # The console build passes the game's output on.
-        candidates = sorted((Path(local) / "Programs" / "Godot").glob("Godot_v*_console.exe"), reverse=True) + candidates
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
+    for folder, pattern in _USUAL_PLACES:
+        # The newest version first.
+        found_here = sorted(Path(os.path.expandvars(folder)).expanduser().glob(pattern), key=_version_in, reverse=True)
+        if found_here:
+            return found_here[0]
     raise GameError("Godot was not found; set GODOT_PATH to the executable (on Windows the *_console.exe)")
+
+
+# On Windows only the console build passes the game's output on. Folders of other systems simply do not exist.
+_USUAL_PLACES = (
+    ("%LOCALAPPDATA%/Programs/Godot", "Godot_v*_console.exe"),
+    ("%LOCALAPPDATA%/Microsoft/WinGet/Packages", "GodotEngine.GodotEngine*/**/Godot_v*_console.exe"),
+    ("~/scoop/apps/godot/current", "*console.exe"),
+    ("%ProgramFiles%/Godot", "Godot_v*_console.exe"),
+    ("/Applications", "Godot*.app/Contents/MacOS/Godot"),
+    ("~/Applications", "Godot*.app/Contents/MacOS/Godot"),
+    ("~/.local/bin", "Godot_v*_linux*"),
+    ("/opt/godot", "Godot_v*_linux*"),
+)
+
+
+def _version_in(path: Path) -> tuple[int, ...]:
+    version = re.search(r"v(\d+(?:\.\d+)*)", path.name)
+    return tuple(int(number) for number in version[1].split(".")) if version else ()
+
+
+def godot_version(godot: Path) -> str:
+    """For example "4.7.2.stable.official.ed1daf0bf"."""
+    try:
+        done = subprocess.run([str(godot), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GameError(f"{godot} does not run: {error}") from error
+    lines = [line for line in done.stdout.splitlines() if re.match(r"\d+\.\d+", line)]
+    if not lines:
+        raise GameError(f"{godot} does not tell its version")
+    return lines[-1].strip()

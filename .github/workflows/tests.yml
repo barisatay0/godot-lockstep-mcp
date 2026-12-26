@@ -1,17 +1,93 @@
 name: tests
-on: [push, pull_request]
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   server:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.14"]
+        exclude:  # macOS runners are scarce.
+          - os: macos-latest
+            python: "3.10"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/test_server.py
+      - run: python tests/test_commands.py
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Install as a user does, and connect a project
+        run: |
+          uvx --from . godot-lockstep-mcp --version
+          uvx --from . godot-lockstep-mcp init --probe --project tests/demo_project
+          git diff --exit-code
+          test -f tests/demo_project/tools/lockstep_probe.gd
+
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            godot: "4.7.2"
+            build: linux.x86_64
+            sha512: 9aa00f7a605200940bce3027a567b782f49bd8e940dd06ae9e987bd65aee1b1467edd56ed84fcdcbdd44354bf613bdbb4e5d2913e925850368e150c59ed54c65
+          - os: ubuntu-latest
+            godot: "4.5"
+            build: linux.x86_64
+            sha512: b5bd5d8a4dd3f44de1d123361beabaafa4825dd05b5e20fd2bfa540f32594f81d82e7c4e86fae420f4faee77d9def573b570f8b156e9c84a4dc2d5123d09e852
+          - os: macos-latest
+            godot: "4.7.2"
+            build: macos.universal
+            sha512: 38aa16e5bba2083941fc5b3e54be0089bd4cc35e32415f5b9fd9a8a6a7b9818255d44532ea8ef94b5aef56c4b407c2d634fa4f657e4ebe681ebbf59b7bac69ca
+          - os: windows-latest
+            godot: "4.7.2"
+            build: win64.exe
+            sha512: 83decd58fdf67b9d657958a1ae6bf1929c20785315a81effe245874cdc57acb709bf868e00778a96984338c1b29dafdb453c6847747694621c6ecf5da2259993
+    name: play (${{ matrix.os }}, Godot ${{ matrix.godot }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/setup-godot
+        with:
+          version: ${{ matrix.godot }}
+          build: ${{ matrix.build }}
+          sha512: ${{ matrix.sha512 }}
+      - name: Doctor
+        run: $DISPLAY_RUN python -m godot_lockstep_mcp doctor --play --project examples/parking
+      - name: Replay the example scenario
+        run: $DISPLAY_RUN python -m godot_lockstep_mcp run --speed 0 --output "$RUNNER_TEMP/out" --project examples/parking
+      - name: Live check
+        run: $DISPLAY_RUN python tests/live_check.py "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: play-${{ matrix.os }}-${{ matrix.godot }}
+          path: ${{ runner.temp }}/out
+    env:
+      PYTHONPATH: ${{ github.workspace }}/src
+      DISPLAY_RUN: ${{ matrix.os == 'ubuntu-latest' && 'xvfb-run -a' || '' }}

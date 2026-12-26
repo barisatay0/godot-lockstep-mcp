@@ -1,6 +1,6 @@
 extends RefCounted
-## Example probe. Copy it into your project, name it in godot_lockstep.json and keep the methods you need:
-## each one is optional and replaces the built-in behaviour.
+## Tells the godot-lockstep MCP server about this game. Named in godot_lockstep.json; development only. Keep the
+## methods you need: each one is optional and replaces the built-in behaviour.
 
 
 ## What the state tool answers, and what act and start return afterwards. Keep it short: an agent reads it often.
@@ -26,4 +26,5 @@ func look(amount: Vector2) -> void:
 
 ## How a scene is opened. Replace it when your game has its own scene loader.
 func open_scene(tree: SceneTree, path: String) -> void:
-	tree.change_scene_to_file(path)
+	if tree.change_scene_to_file(path) != OK:
+		push_error("cannot open %s" % path)

@@ -4,12 +4,8 @@ Speaks MCP over stdio, one JSON-RPC message per line. Standard library only.
 """
 from __future__ import annotations
 
-import argparse
 import json
-import os
-import sys
 import traceback
-from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__
@@ -92,18 +88,3 @@ def serve(session: GameSession, source: TextIO, sink: TextIO) -> None:
                 sink.flush()
     finally:
         session.stop()
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="godot-lockstep-mcp", description=__doc__.splitlines()[0])
-    parser.add_argument("--project", type=Path, default=Path(os.environ.get("GODOT_PROJECT") or "."),
-                        help="folder of project.godot (default: GODOT_PROJECT, else the current folder or one above)")
-    parser.add_argument("--version", action="version", version=__version__)
-    arguments = parser.parse_args()
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    serve(GameSession(arguments.project.resolve()), sys.stdin, sys.stdout)
-
-
-if __name__ == "__main__":
-    main()

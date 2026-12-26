@@ -1,36 +1,53 @@
 # godot-lockstep-mcp
 
+[![tests](https://github.com/barisatay0/godot-lockstep-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/barisatay0/godot-lockstep-mcp/actions/workflows/tests.yml)
+
 An [MCP](https://modelcontextprotocol.io/) server that lets an AI agent play, inspect and measure your running
 Godot game. **The game stands still while the agent thinks.**
+
+![An agent types a name, drives a car into a parking bay, checks the result and saves it as a test](docs/demo.gif)
 
 An agent needs seconds between two actions. In a game that keeps running, the car is in the wall by then. Here the
 agent says "hold the throttle until the speed is above 30, for at most 10 seconds", the game advances exactly that
 many frames, and freezes again.
 
 - **Frozen between calls.** One frame is one physics tick, and time passes only when a tool asks for it.
+- **What was played becomes a test.** The agent saves it, and you or your build machine repeat it without an agent.
 - **Online games too.** A server does not wait for a frozen player, so `online` mode lets time run on between calls.
-- **Nothing in your project.** No addon, no autoload, no change to `project.godot`.
+- **Nothing in your game.** No addon, no autoload, no change to `project.godot`.
 - **Your saves are safe.** The game runs with its own `user://` folder. If that ever fails, the server stops the game.
 - **Errors come with the answer.** Every reply lists the script errors and warnings raised since the last one, with
   file, line and backtrace.
 - **No dependencies.** Python standard library and GDScript.
 
-## Requirements
-
-- Godot 4.5 or later, with GDScript support (the .NET build has it too)
-- Python 3.10 or later
-- A display: screenshots and input need a window
-
-Tested with Godot 4.7.2 on Windows 11. Linux and macOS are written for but not tested yet; reports are welcome.
-
 ## Install
+
+You need Godot 4.5 or later (standard or .NET build), Python 3.10 or later, and a display. Every change is tested by
+playing a game on Linux, Windows and macOS.
+
+With [uv](https://docs.astral.sh/uv/) and Git installed, run this in your project's folder:
+
+```
+uvx --from git+https://github.com/barisatay0/godot-lockstep-mcp godot-lockstep-mcp init
+```
+
+It adds the server to `.mcp.json` for Claude Code. For other clients add `--client cursor` or `--client vscode`. Then
+restart the client and ask your agent to play the game.
+
+`init` keeps everything else in that file. More options: `--mode online` for a game that needs a server, `--probe` for
+an example [probe](#teach-it-your-game).
+
+If something does not work, run the same command with `doctor` instead of `init`. It checks Python, Godot, the display
+and your project; `doctor --play` also starts the game.
+
+<details>
+<summary>Without uv, or with another client</summary>
 
 ```
 git clone https://github.com/barisatay0/godot-lockstep-mcp.git
 ```
 
-Then add the server to your MCP client. For Claude Code, put this into `.mcp.json` next to your
-`project.godot`:
+Every MCP client that starts servers over stdio works. The entry looks like this:
 
 ```json
 {
@@ -47,6 +64,8 @@ Then add the server to your MCP client. For Claude Code, put this into `.mcp.jso
 The project is found from the folder the client starts the server in. Otherwise pass `--project /path/to/project` or
 set `GODOT_PROJECT`.
 
+</details>
+
 Godot is looked up in `GODOT_PATH`, then as `godot` or `godot4` on the `PATH`, then in the usual places. On Windows,
 use the `*_console.exe`: it passes the game's output on.
 
@@ -55,31 +74,59 @@ use the `*_console.exe`: it passes the game's output on.
 | Tool | What it does |
 |---|---|
 | `start` | Starts the game and waits for a scene. Options: mode, renderer, window size, speed, empty test profile, re-import |
-| `act` | Holds inputs and turns the view for a stretch of game time. Can stop early on a condition (`until`) and sample a value over time (`track`) |
+| `act` | Plays a list of steps: click, type, hold inputs, turn the view, wait for a condition. Can sample a value over time |
+| `click` | Clicks one control by id, text, name or path. Waits for it, scrolls to it, and warns when something covers it |
 | `state` | A short summary of the game |
 | `screenshot` | The current frame, or a close-up of a region |
-| `ui` | The visible controls with text, path and position, including those in SubViewports |
-| `click` | Clicks a control by text, name or path, and can type into it. Warns when something covers the control |
+| `ui` | The visible controls, one short line each, including those in SubViewports |
+| `check` | Whether an expression is true |
+| `save_scenario` | Saves everything since `start` as a test |
 | `eval` | Runs GDScript in the live game; `await` works |
 | `tree` | The live scene tree, or the nodes that match a name or class |
-| `perf` | Frame time, GPU time, draw calls and memory over real frames, without VSync and the game's own frame limit |
+| `perf` | Frame, main thread, rendering and GPU time, draw calls and memory over real frames, without VSync and the game's own frame limit |
 | `logs` | Raw Godot output, also after a crash |
 | `stop` | Closes the game |
 
-An `act` call looks like this:
+One `act` call can start a game and drive off:
 
 ```json
 {
   "steps": [
-    { "seconds": 10, "hold": { "throttle": 0.7 } },
-    { "seconds": 1, "hold": { "brake": 1 }, "look": [120, 0] }
+    { "click": "Your name", "text": "Ada" },
+    { "click": "Start" },
+    { "until": "scene.is_ready", "seconds": 20 },
+    { "hold": { "throttle": 0.7 }, "look": [120, 0], "seconds": 3 }
   ],
-  "until": "scene.get_node(\"Player\").is_on_wall()",
-  "track": "scene.get_node(\"Player\").velocity.length()"
+  "track": "scene.car.speed",
+  "screenshot": true
 }
 ```
 
-Inputs are input map actions (`jump`), keys (`key:W`) or mouse buttons (`mouse:left`).
+Inputs are input map actions (`jump`), keys (`key:W`) or mouse buttons (`mouse:left`). With `"screenshot": true` the
+picture comes with the answer; `start`, `click` and `eval` can do that too.
+
+## Tests without an agent
+
+Ask your agent: "Play through the first level with a fresh profile, check that the door opens, and save it as a
+scenario." It ends up in `lockstep/<name>.json`, a short file to read, edit and commit. Then repeat it:
+
+```
+godot-lockstep-mcp run                       # all scenarios of the project
+godot-lockstep-mcp run lockstep/door.json --speed 0
+```
+
+(With uv, put `uvx --from git+https://github.com/barisatay0/godot-lockstep-mcp` in front.)
+
+Every scenario starts with an empty profile of its own. It fails if a check is false, a step cannot be done, or the game
+raises an error that is not listed under `allow_errors` in the file. A failure leaves a picture and the game's log, and
+the exit code is 1.
+
+In `stepped` mode the same inputs arrive in the same physics ticks every time, so a replay is exact as far as the game
+itself is: random numbers need a fixed seed. In the other modes prefer `until` to fixed times. Text typed into password
+fields is not saved; the file refers to an environment variable instead.
+
+On a Linux build machine without a display, put `xvfb-run -a` in front. This repository
+[does that](.github/workflows/tests.yml) with [its example game](examples/parking).
 
 ## Modes
 
@@ -99,13 +146,14 @@ This is optional. Put a `godot_lockstep.json` next to `project.godot`:
 {
   "mode": "stepped",
   "scenes": { "menu": "res://ui/menu.tscn", "level1": "res://levels/level_1.tscn" },
-  "probe": "res://tools/probe.gd"
+  "probe": "res://tools/lockstep_probe.gd"
 }
 ```
 
-`mode` is what `start` uses unless told otherwise. `scenes` are short names for `start`. The `probe` is a script that describes your game to the agent: what `state`
-reports, how the view turns, how scenes are opened. See [examples/probe.gd](examples/probe.gd). Without one, `state`
-reports the scene, the camera and the first node in the group `player`.
+`mode` is what `start` uses unless told otherwise. `scenes` are short names for `start`. The `probe` is a script that
+describes your game to the agent: what `state` reports, how the view turns, how scenes are opened. `init --probe` adds
+[this example](src/godot_lockstep_mcp/templates/probe.gd) for you to change. Without one, `state` reports the scene, the
+camera and the first node in the group `player`.
 
 ## How it works
 
@@ -138,8 +186,9 @@ trust, as you would a terminal.
 ## Development
 
 ```
-python tests/test_server.py    # protocol and server, without Godot
-python tests/live_check.py     # plays tests/demo_project in a real window, about 20 s
+python tests/test_server.py      # protocol and server, without Godot
+python tests/test_commands.py    # scenarios, init, doctor and run, without Godot
+python tests/live_check.py       # plays tests/demo_project in a real window, about 30 s
 ```
 
 The demo project treats every GDScript warning as an error, runs physics at 120 Hz and applies its own window size and

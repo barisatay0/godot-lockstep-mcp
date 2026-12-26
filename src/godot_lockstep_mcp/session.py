@@ -12,6 +12,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,7 +20,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from .project import GameError, Project, find_godot, find_project, load_project
+from .project import MODES, GameError, Project, find_godot, find_project, load_project
+from .scenario import Recorder
 
 HOST_SCENE = Path(__file__).resolve().parent / "bridge" / "host.tscn"
 ENV_PREFIX = "GODOT_LOCKSTEP_"
@@ -28,6 +30,15 @@ CONNECT_TIMEOUT_S = 60.0
 QUIT_TIMEOUT_S = 10.0
 IMPORT_TIMEOUT_S = 600.0
 LOG_LINES = 2000
+
+
+def profile_environment(profile: Path) -> dict[str, str]:
+    """What makes Godot keep user:// inside the profile. Every system looks at something else."""
+    if os.name == "nt":
+        return {"APPDATA": str(profile)}
+    if sys.platform == "darwin":
+        return {"HOME": str(profile)}
+    return {"XDG_DATA_HOME": str(profile), "XDG_CONFIG_HOME": str(profile / "config")}
 
 
 def clear_profile(profile: Path) -> None:
@@ -63,8 +74,12 @@ def _kill(pid: int) -> None:
 
 
 class GameSession:
-    def __init__(self, start_folder: Path) -> None:
+    def __init__(self, start_folder: Path, profile: str = "profile") -> None:
+        """profile: name of the user:// folder; scenarios use their own, so they never clear the agent's."""
         self._start_folder = start_folder
+        self._profile_name = profile
+        self.recorder = Recorder()
+        self.mode = MODES[0]
         self.project = Project(start_folder)
         self._process: subprocess.Popen[str] | None = None
         self._socket: socket.socket | None = None
@@ -86,10 +101,10 @@ class GameSession:
         """Starts the game. Returns whether a project that Godot had never seen was imported first."""
         self.stop()
         self.project = project = load_project(find_project(self._start_folder))
-        mode = mode or project.mode
+        self.mode = mode = mode or project.mode
         scene = project.resolve_scene(scene)
         godot = find_godot()
-        profile = self._work_dir() / "profile"
+        profile = self.work_dir() / self._profile_name
         profile.mkdir(parents=True, exist_ok=True)
         if fresh:
             clear_profile(profile)
@@ -108,8 +123,7 @@ class GameSession:
             command.append(HOST_SCENE.as_posix())
             if game_args:
                 command += ["--", *game_args]
-            environment = os.environ | {
-                "APPDATA": str(profile), "XDG_DATA_HOME": str(profile), "XDG_CONFIG_HOME": str(profile / "config"),
+            environment = os.environ | profile_environment(profile) | {
                 ENV_PREFIX + "PORT": str(listener.getsockname()[1]), ENV_PREFIX + "TOKEN": token,
                 ENV_PREFIX + "MODE": mode, ENV_PREFIX + "SCENE": scene, ENV_PREFIX + "PROBE": project.probe,
             }
@@ -205,7 +219,7 @@ class GameSession:
             text = str(answer["error"])
             if answer.get("errors"):
                 text += "\n" + json.dumps(answer["errors"], ensure_ascii=False, indent=1)
-            raise GameError(text)
+            raise GameError(text, answer.get("record"))
         return answer
 
     def _read_message(self, timeout: float) -> dict[str, Any]:
@@ -230,13 +244,13 @@ class GameSession:
             raise GameError(f"unreadable answer from the game: {error}") from error
         return message if isinstance(message, dict) else {}
 
-    def _work_dir(self) -> Path:
+    def work_dir(self) -> Path:
         """Outside the project, one per project."""
         key = hashlib.sha256(str(self.project.root).encode()).hexdigest()[:12]
         return Path(tempfile.gettempdir()).resolve() / "godot-lockstep-mcp" / f"{self.project.root.name}-{key}"
 
     def new_shot_path(self, suffix: str) -> Path:
-        folder = self._work_dir() / "shots"
+        folder = self.work_dir() / "shots"
         folder.mkdir(parents=True, exist_ok=True)
         self._shots += 1
         return folder / f"shot_{os.getpid()}_{self._shots:04d}{suffix}"

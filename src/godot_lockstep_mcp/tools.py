@@ -9,16 +9,22 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .project import MODES, GameError
+from .scenario import CLICK_SECONDS
 from .session import GameSession
 
 MAX_ACT_SECONDS = 600.0
+TAP_SECONDS = 0.1
+WITHIN_SECONDS = 1.0
+INLINE_SHOT_WIDTH = 960
 INSTRUCTIONS = (
     "Plays and inspects a running Godot game. In stepped mode (default) the game is frozen between calls: time "
     "passes only in act, click, eval (while it awaits, or with frames) and perf. Typical loop: start, act with "
-    "'until', read the returned state, take a screenshot when the look matters, stop. A game that talks to a server "
+    "'until', read the returned state, stop. Do a whole sequence in one act call (clicks, typing, waiting, driving) "
+    "and pass screenshot: true when the look matters, instead of separate calls. A game that talks to a server "
     "loses it while frozen: start it in online mode, where time runs on between calls. Answers list the errors and "
     "warnings Godot raised since the previous one under 'errors'. Saves and settings live in a separate test "
-    "profile, never the player's own."
+    "profile, never the player's own. To keep what you played as a test: start with fresh_profile, state what must be "
+    "true with check, then save_scenario."
 )
 
 
@@ -27,6 +33,11 @@ def _schema(properties: dict[str, Any], required: tuple[str, ...] = ()) -> dict[
 
 
 _TEXT, _BOOL, _NUMBER, _INT = {"type": "string"}, {"type": "boolean"}, {"type": "number"}, {"type": "integer"}
+_SHOT = {"screenshot": _BOOL | {"description": "Also return the picture afterwards."}}
+
+
+def _numbers(count: int, description: str) -> dict[str, Any]:
+    return {"type": "array", "items": _NUMBER, "minItems": count, "maxItems": count, "description": description}
 
 
 def _tool(name: str, description: str, schema: dict[str, Any], read_only: bool = False) -> dict[str, Any]:
@@ -49,71 +60,81 @@ TOOLS: list[dict[str, Any]] = [
         "reimport": _BOOL | {"description": "Run --import first: after a new class_name, asset or shader."},
         "game_args": {"type": "array", "items": _TEXT,
                       "description": "Arguments for the game itself (after '--')."},
-    })),
+    } | _SHOT)),
     _tool("stop", "Close the game.", _schema({})),
     _tool("state", "Short game state: scene, camera and player, or whatever the project's probe reports.",
           _schema({}), True),
-    _tool("act", "Play for a stretch of game time: hold input actions and turn the view, step after step. Inputs are "
-                 "released at the end. Returns the state afterwards.", _schema({
+    _tool("act", "Play: a list of steps, done one after the other. A step can click, type, hold inputs, turn the view and wait. "
+                 "Inputs are released at the end. Returns the state afterwards, and 'problem' if a step could not be done "
+                 "(the steps after it are skipped). E.g. [{\"click\": \"Play\"}, {\"click\": \"Name\", \"text\": \"Ada\\n\"}, "
+                 "{\"until\": \"scene.is_ready\", \"seconds\": 20}, {\"hold\": {\"jump\": 1}}].", _schema({
         "steps": {"type": "array", "minItems": 1, "items": _schema({
-            "seconds": _NUMBER | {"description": "Game seconds, default 0.1 (a tap)."},
+            "click": _TEXT | {"description": "Click this control first: its id from ui (#7), text, name or node path."},
+            "click_at": _numbers(2, "Click this [x, y] canvas position first."),
+            "within": _NUMBER | {"description": f"Game seconds to wait for the control to appear. Default {WITHIN_SECONDS:g}."},
+            "text": _TEXT | {"description": "Type into the clicked or focused field, replacing its text. \\n presses Enter."},
             "hold": {"type": "object", "additionalProperties": _NUMBER,
                      "description": "Input to strength 0..1: input map actions, keys or mouse buttons, e.g. "
                                     "{\"jump\": 1, \"key:W\": 1, \"mouse:left\": 1}. An unknown action is answered "
                                     "with the list."},
-            "look": {"type": "array", "items": _NUMBER, "minItems": 2, "maxItems": 2,
-                     "description": "Mouse look during the step, [right, down] in pixels, or in the unit of the "
-                                    "project's probe if it implements look."},
+            "look": _numbers(2, "Mouse look during the step, [right, down] in pixels, or in the unit of the project's probe "
+                                "if it implements look."),
+            "seconds": _NUMBER | {"description": f"Game seconds. Default {TAP_SECONDS:g} (a tap), after a click {CLICK_SECONDS:g}."},
+            "until": _TEXT | {"description": "End the step when this GDScript expression is true; a problem if it is not "
+                                             "within 'seconds'."},
         })},
-        "until": _TEXT | {"description": "GDScript expression checked every frame; stops when true. Sees tree, root, "
-                                         "scene, autoloads. E.g. 'scene.get_node(\"Player\").is_on_floor()'."},
+        "until": _TEXT | {"description": "GDScript expression checked every frame; ends the whole call when true. Sees tree, "
+                                         "root, scene, autoloads. E.g. 'scene.get_node(\"Player\").is_on_floor()'."},
         "track": _TEXT | {"description": "GDScript expression sampled over time (at most 60 values)."},
         "keep_holding": _BOOL | {"description": "Leave the last inputs pressed for the next call."},
-    }, ("steps",))),
+    } | _SHOT, ("steps",))),
     _tool("screenshot", "The current frame as an image. Costs no game time.", _schema({
         "max_width": _INT | {"description": "Default 1280."},
-        "region": {"type": "array", "items": _NUMBER, "minItems": 4, "maxItems": 4,
-                   "description": "[x, y, width, height] in canvas units (as in ui), for a close-up."},
+        "region": _numbers(4, "[x, y, width, height] in canvas units (as in ui), for a close-up."),
         "save_as": _TEXT | {"description": "Also keep it at this new project-relative .png or .jpg path."},
     }), True),
-    _tool("ui", "Visible controls with text, type, path and rect in canvas units, including those inside SubViewports.", _schema({
+    _tool("ui", "Visible controls, one per line: id, type, text, (what a field asks for), [x,y width x height] in canvas "
+                "units, special state. Includes those inside SubViewports.", _schema({
         "interactive_only": _BOOL, "filter": _TEXT | {"description": "Part of the text or node name."},
+        "paths": _BOOL | {"description": "Add the node paths."},
     }), True),
-    _tool("click", "Click a control by its text, name or node path, or a canvas position. Can type text afterwards.", _schema({
-        "target": _TEXT, "x": _NUMBER, "y": _NUMBER, "text": _TEXT,
-        "wait_seconds": _NUMBER | {"description": "Game time to let pass afterwards. Default 0.35."},
-    })),
+    _tool("click", "Click one control or canvas position, scrolling to it if needed. Can type text afterwards. "
+                   "For more than one click use act.", _schema({
+        "target": _TEXT | {"description": "Id from ui (#7), text, name or node path."}, "x": _NUMBER, "y": _NUMBER,
+        "text": _TEXT | {"description": "Replaces the text of the field. \\n presses Enter."},
+        "within": _NUMBER | {"description": f"Game seconds to wait for the control to appear. Default {WITHIN_SECONDS:g}."},
+        "wait_seconds": _NUMBER | {"description": f"Game time to let pass afterwards. Default {CLICK_SECONDS:g}."},
+    } | _SHOT)),
     _tool("eval", "Run GDScript in the live game. Sees tree, root, scene, every autoload and class_name; await works.", _schema({
-        "code": _TEXT | {"description": "Statements; use return for a value."},
-        "expression": _TEXT | {"description": "Instead of code: a single expression."},
+        "code": _TEXT | {"description": "Statements; use return for a value. Becomes part of a saved scenario."},
+        "expression": _TEXT | {"description": "Instead of code: a single expression, for reading."},
         "frames": _INT | {"description": "Game frames to let pass afterwards, e.g. 1 before a screenshot. Default 0."},
-    })),
+    } | _SHOT)),
+    _tool("check", "Is this true? A check that passes becomes part of a saved scenario.", _schema({
+        "expression": _TEXT | {"description": "GDScript expression, e.g. 'scene.coins == 3'."},
+        "show": _TEXT | {"description": "Expression whose value helps when it is false, e.g. 'scene.coins'."},
+        "name": _TEXT | {"description": "What it means, for the person who reads the test."},
+    }, ("expression",)), True),
+    _tool("save_scenario", "Save everything since start as lockstep/<name>.json: a test that 'godot-lockstep-mcp run' "
+                           "repeats without an agent.", _schema({
+        "name": _TEXT, "about": _TEXT | {"description": "One sentence on what it tests."}, "overwrite": _BOOL}, ("name",))),
     _tool("tree", "The live scene tree, or the nodes whose name or type contains a filter.", _schema({
         "path": _TEXT | {"description": "Start node, default /root."}, "depth": _INT | {"description": "Default 3."},
         "filter": _TEXT, "properties": _BOOL | {"description": "Add the script variables of the start node."},
     }), True),
-    _tool("perf", "Frame, GPU, draw call and memory numbers over real frames, without VSync and the game's own frame limit. "
-                  "Says so when something else seems to limit the frame rate.", _schema({"frames": _INT | {"description": "Default 300."}})),
+    _tool("perf", "Times of real frames, without VSync and the game's own frame limit: whole frame, main thread (scripts and "
+                  "physics), rendering, GPU. Also draw calls and memory. Says so when something else limits the frame rate.",
+          _schema({"frames": _INT | {"description": "Default 300."}})),
     _tool("logs", "Raw Godot output, also after a crash.", _schema({
         "lines": _INT | {"description": "Default 50."}, "filter": _TEXT}), True),
 ]
 
+Answer = dict[str, Any]
+"""{result, errors?, note?, record?, image?}: result, errors and note go to the agent, record to the scenario recorder."""
+
 
 def _frames(session: GameSession, seconds: Any, default: float) -> int:
     return max(1, round(float(default if seconds is None else seconds) * session.fps))
-
-
-def _reply(answer: dict[str, Any]) -> list[dict[str, Any]]:
-    body: dict[str, Any] = {"result": answer.get("result")}
-    if answer.get("errors"):
-        body["errors"] = answer["errors"]
-    if answer.get("note"):
-        body["note"] = answer["note"]
-    return [_text(body)]
-
-
-def _text(value: Any) -> dict[str, Any]:
-    return {"type": "text", "text": value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}
 
 
 def to_script_body(code: str) -> str:
@@ -127,37 +148,49 @@ def to_script_body(code: str) -> str:
     return "\n".join(out)
 
 
-def _start(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
+def _start(session: GameSession, a: dict[str, Any]) -> Answer:
     size = (int(a.get("width", 1280)), int(a.get("height", 720)))
     was_new = session.start(a.get("scene", ""), mode=a.get("mode", ""), renderer=a.get("renderer", ""), size=size,
                             fresh=bool(a.get("fresh_profile")), reimport=bool(a.get("reimport")), game_args=a.get("game_args"))
     try:
         answer = session.request("ready", {"speed": a.get("speed", 2.0), "window": size}, timeout=180.0)
-        if was_new:
-            answer["note"] = "Godot had never imported this project, so that was done first"
-        return _reply(answer)
     except GameError:
         session.stop()
         raise
+    if was_new:
+        answer["note"] = "Godot had never imported this project, so that was done first"
+    elif any(re.search(r"Could not find (base class|type)|not declared in the current scope", str(error.get("message")))
+             for error in answer.get("errors", [])):
+        answer["note"] = "Godot may not know a new class_name yet; start again with reimport: true"
+    return answer
 
 
-def _stop(session: GameSession, _: dict[str, Any]) -> list[dict[str, Any]]:
+def _stop(session: GameSession, _: dict[str, Any]) -> Answer:
     was_running = session.is_running
     session.stop()
-    return [_text("stopped" if was_running else "was not running")]
+    return {"result": "stopped" if was_running else "was not running"}
 
 
-def _act(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
-    steps = [{"frames": _frames(session, step.get("seconds"), 0.1), "hold": step.get("hold", {}), "look": step.get("look", [0, 0])}
-             for step in a["steps"]]
-    seconds = sum(step["frames"] for step in steps) / session.fps
+def _act(session: GameSession, a: dict[str, Any]) -> Answer:
+    known = next(tool for tool in TOOLS if tool["name"] == "act")["inputSchema"]["properties"]["steps"]["items"]["properties"]
+    steps, seconds = [], 0.0
+    for number, step in enumerate(a["steps"], 1):
+        if not isinstance(step, dict) or set(step) - set(known):
+            raise GameError(f"step {number} must be an object with some of: {', '.join(known)}")
+        is_click = "click" in step or "click_at" in step
+        sent = {key: step[key] for key in ("click", "click_at", "text", "hold", "look", "until") if key in step}
+        sent["frames"] = _frames(session, step.get("seconds"), CLICK_SECONDS if is_click else TAP_SECONDS)
+        if is_click:
+            sent["within_frames"] = _frames(session, step.get("within"), WITHIN_SECONDS)
+        seconds += (sent["frames"] + sent.get("within_frames", 0)) / session.fps
+        steps.append(sent)
     if seconds > MAX_ACT_SECONDS:
         raise GameError(f"{seconds:.0f} s is too long for one call (at most {MAX_ACT_SECONDS:.0f} s)")
     params = {key: a[key] for key in ("until", "track", "keep_holding") if key in a}
-    return _reply(session.request("act", params | {"steps": steps}, timeout=60.0 + seconds * 4.0))
+    return session.request("act", params | {"steps": steps}, timeout=60.0 + seconds * 4.0)
 
 
-def _screenshot(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
+def _screenshot(session: GameSession, a: dict[str, Any]) -> Answer:
     keep = _keep_path(session.project.root, a["save_as"]) if a.get("save_as") else None
     path = session.new_shot_path(".jpg")
     params = {key: a[key] for key in ("max_width", "region") if key in a}
@@ -166,10 +199,10 @@ def _screenshot(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]
         keep.parent.mkdir(parents=True, exist_ok=True)
         session.request("screenshot", params | {"path": keep.as_posix(), "max_width": 16384})
         answer["result"]["saved_as"] = str(keep)
-    image = {"type": "image", "data": base64.b64encode(path.read_bytes()).decode("ascii"), "mimeType": "image/jpeg"}
+    answer["image"] = path.read_bytes()
     path.unlink(missing_ok=True)
     del answer["result"]["path"]
-    return [image, *_reply(answer)]
+    return answer
 
 
 def _keep_path(root: Path, name: str) -> Path:
@@ -181,37 +214,50 @@ def _keep_path(root: Path, name: str) -> Path:
     return path
 
 
-def _click(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
+def _click(session: GameSession, a: dict[str, Any]) -> Answer:
     if "target" not in a and not ("x" in a and "y" in a):
         raise GameError("click needs a target, or x and y")
-    params = {key: a[key] for key in ("target", "x", "y", "text") if key in a}
-    return _reply(session.request("click", params | {"settle_frames": _frames(session, a.get("wait_seconds"), 0.35)}))
+    params = {"click": a["target"]} if "target" in a else {"click_at": [a["x"], a["y"]]}
+    if "text" in a:
+        params["text"] = a["text"]
+    return session.request("click", params | {"frames": _frames(session, a.get("wait_seconds"), CLICK_SECONDS),
+                                              "within_frames": _frames(session, a.get("within"), WITHIN_SECONDS)})
 
 
-def _eval(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
+def _eval(session: GameSession, a: dict[str, Any]) -> Answer:
     if bool(a.get("code")) == bool(a.get("expression")):
         raise GameError("eval needs either code or expression")
     body = to_script_body(a["code"]) if a.get("code") else f"\treturn ({a['expression']})"
-    return _reply(session.request("eval", {"body": body, "frames": int(a.get("frames", 0))}))
+    # What the code changed is on screen only after the next frame.
+    return session.request("eval", {"body": body, "frames": int(a.get("frames", 2 if a.get("screenshot") else 0))})
 
 
-def _logs(session: GameSession, a: dict[str, Any]) -> list[dict[str, Any]]:
+def _check(session: GameSession, a: dict[str, Any]) -> Answer:
+    return session.request("check", {key: a[key] for key in ("expression", "show") if key in a})
+
+
+def _save_scenario(session: GameSession, a: dict[str, Any]) -> Answer:
+    return {"result": session.recorder.save(session.project.root, a["name"], a.get("about", ""), bool(a.get("overwrite")))}
+
+
+def _logs(session: GameSession, a: dict[str, Any]) -> Answer:
     needle = str(a.get("filter", "")).lower()
     lines = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in list(session.log)]
-    return [_text("\n".join([line for line in lines if needle in line.lower()][-int(a.get("lines", 50)):]) or "(empty)")]
+    return {"result": "\n".join([line for line in lines if needle in line.lower()][-int(a.get("lines", 50)):]) or "(empty)"}
 
 
-def _plain(method: str) -> Callable[[GameSession, dict[str, Any]], list[dict[str, Any]]]:
-    return lambda session, a: _reply(session.request(method, a))
+def _plain(method: str) -> Callable[[GameSession, dict[str, Any]], Answer]:
+    return lambda session, a: session.request(method, a)
 
 
-_HANDLERS: dict[str, Callable[[GameSession, dict[str, Any]], list[dict[str, Any]]]] = {
-    "start": _start, "stop": _stop, "act": _act, "screenshot": _screenshot, "click": _click, "eval": _eval,
-    "logs": _logs, "state": _plain("state"), "ui": _plain("ui"), "tree": _plain("tree"), "perf": _plain("perf"),
+_HANDLERS: dict[str, Callable[[GameSession, dict[str, Any]], Answer]] = {
+    "start": _start, "stop": _stop, "act": _act, "screenshot": _screenshot, "click": _click, "eval": _eval, "check": _check,
+    "save_scenario": _save_scenario, "logs": _logs, "state": _plain("state"), "ui": _plain("ui"), "tree": _plain("tree"),
+    "perf": _plain("perf"),
 }
 
 
-def call_tool(session: GameSession, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+def run_tool(session: GameSession, name: str, arguments: dict[str, Any]) -> Answer:
     schema = next(tool["inputSchema"] for tool in TOOLS if tool["name"] == name)
     unknown = set(arguments) - set(schema["properties"])
     missing = set(schema["required"]) - set(arguments)
@@ -219,3 +265,36 @@ def call_tool(session: GameSession, name: str, arguments: dict[str, Any]) -> lis
         raise GameError(f"{name}: unknown {sorted(unknown)}, missing {sorted(missing)}; "
                         f"known arguments: {', '.join(schema['properties']) or 'none'}")
     return _HANDLERS[name](session, arguments)
+
+
+def call_tool(session: GameSession, name: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    """Runs a tool for the agent and records it. Returns MCP content."""
+    try:
+        answer = run_tool(session, name, arguments)
+    except GameError as error:
+        session.recorder.note_time(int(error.record.get("frames", 0)), session.fps)
+        raise
+    session.recorder.note(name, arguments, answer, session.fps, session.mode)
+    if arguments.get("screenshot") is True:
+        answer["image"] = _screenshot(session, {"max_width": INLINE_SHOT_WIDTH})["image"]
+    content = [{"type": "text", "text": _to_text(answer)}]
+    if "image" in answer:
+        content.insert(0, {"type": "image", "data": base64.b64encode(answer["image"]).decode("ascii"), "mimeType": "image/jpeg"})
+    return content
+
+
+def _to_text(answer: Answer) -> str:
+    """Compact text: lists of lines stay lines, which costs an agent far less than JSON."""
+    result = answer.get("result")
+    extra = {key: answer[key] for key in ("errors", "note") if answer.get(key)}
+    if isinstance(result, str):
+        return "\n".join([result, *([_json(extra)] if extra else [])])
+    if isinstance(result, dict) and ("controls" in result or "tree" in result):
+        rest = {key: value for key, value in result.items() if key not in ("controls", "tree")} | extra
+        body = result["tree"] if "tree" in result else "\n".join(result["controls"]) or "nothing visible matches"
+        return "\n".join([body, *([_json(rest)] if rest else [])])
+    return _json({"result": result} | extra)
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)

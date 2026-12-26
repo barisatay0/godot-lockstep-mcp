@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "godot-lockstep-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server that lets an AI agent play, inspect and measure a running Godot game, frozen in time between calls."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,7 +14,7 @@ keywords = ["godot", "mcp", "ai", "testing", "gamedev"]
 dependencies = []
 
 [project.scripts]
-godot-lockstep-mcp = "godot_lockstep_mcp.server:main"
+godot-lockstep-mcp = "godot_lockstep_mcp.cli:main"
 
 [project.urls]
 Repository = "https://github.com/barisatay0/godot-lockstep-mcp"

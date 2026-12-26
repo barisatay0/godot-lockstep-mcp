@@ -8,6 +8,7 @@ const MAX_FPS: int = 30
 
 var yaw_deg: float = 0.0
 var ticks: int = 0
+var submitted: String = ""
 
 @onready var _body: CharacterBody3D = $Player
 @onready var _button: Button = $Ui/Collect
@@ -22,7 +23,8 @@ func _ready() -> void:
 	get_window().size = Vector2i(800, 450)
 	Engine.max_fps = MAX_FPS
 	DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
-	if _button.pressed.connect(_on_collect) != OK:
+	var edit: LineEdit = $Ui/Name
+	if _button.pressed.connect(_on_collect) != OK or edit.text_submitted.connect(_on_submitted) != OK:
 		push_error("not connected")
 
 
@@ -37,6 +39,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	var motion: InputEventMouseMotion = event as InputEventMouseMotion
 	if motion != null and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		yaw_deg += motion.relative.x * DEGREES_PER_PIXEL
+
+
+func _on_submitted(text: String) -> void:
+	submitted = text
 
 
 func _on_collect() -> void:

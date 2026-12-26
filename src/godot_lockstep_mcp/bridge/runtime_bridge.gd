@@ -20,7 +20,8 @@ const DefaultProbe = preload("default_probe.gd")
 
 const ENV_PREFIX: String = "GODOT_LOCKSTEP_"
 const HOST: String = "127.0.0.1"
-const CONNECT_TIMEOUT_MS: int = 5000
+const CONNECT_TIMEOUT_MS: int = 3000
+const CONNECT_ATTEMPTS: int = 5
 const IDLE_SLEEP_MS: int = 3
 
 var is_stepped: bool = true
@@ -38,6 +39,8 @@ var game_captures_mouse: bool = false
 var speed: float = 1.0
 ## Called once per game frame while a command lets frames through; returning true ends the wait early.
 var on_frame: Callable = Callable()
+## Called when the bridge is done with a physics tick and the game begins to work.
+var on_work: Callable = Callable()
 ## True while the agent turns the view by mouse: games ignore mouse motion unless the mouse is captured.
 var is_looking: bool = false
 
@@ -72,7 +75,7 @@ func _ready() -> void:
 		else:
 			push_error("Lockstep: the probe %s does not load" % _setting("PROBE"))
 	_commands = Commands.new()
-	_commands.bridge = self
+	_commands.setup(self)
 	if not _connect_to_server():
 		push_error("Lockstep: the MCP server does not answer")
 		get_tree().quit(1)
@@ -132,12 +135,17 @@ func _setting(key: String) -> String:
 
 
 func _connect_to_server() -> bool:
-	if _peer.connect_to_host(HOST, _setting("PORT").to_int()) != OK:
-		return false
-	var give_up_ms: int = Time.get_ticks_msec() + CONNECT_TIMEOUT_MS
-	while _peer.get_status() == StreamPeerTCP.STATUS_CONNECTING and Time.get_ticks_msec() < give_up_ms:
-		_peer.poll()
-		OS.delay_msec(IDLE_SLEEP_MS)
+	# Windows sometimes loses a connection attempt, even within one machine.
+	for _attempt: int in CONNECT_ATTEMPTS:
+		_peer.disconnect_from_host()
+		if _peer.connect_to_host(HOST, _setting("PORT").to_int()) != OK:
+			continue
+		var give_up_ms: int = Time.get_ticks_msec() + CONNECT_TIMEOUT_MS
+		while _peer.get_status() == StreamPeerTCP.STATUS_CONNECTING and Time.get_ticks_msec() < give_up_ms:
+			_peer.poll()
+			OS.delay_msec(IDLE_SLEEP_MS)
+		if _peer.get_status() == StreamPeerTCP.STATUS_CONNECTED:
+			break
 	if _peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
 		return false
 	_peer.set_no_delay(true)
@@ -145,8 +153,14 @@ func _connect_to_server() -> bool:
 	return true
 
 
-## Start of a frame: the last one is finished and on screen.
 func _on_physics_frame() -> void:
+	_hold_or_serve()
+	if on_work.is_valid():
+		on_work.call()
+
+
+## Start of a frame: the last one is finished and on screen.
+func _hold_or_serve() -> void:
 	# More than one tick in a frame, when the game changed its physics rate.
 	if is_stepped and Engine.get_process_frames() == _last_frame:
 		return

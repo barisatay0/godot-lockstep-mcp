@@ -1,0 +1,46 @@
+name: Set up Godot
+description: Downloads an official Godot build, checks it and sets GODOT_PATH
+inputs:
+  version:
+    required: true
+    description: For example 4.7.2
+  build:
+    required: true
+    description: linux.x86_64, macos.universal or win64.exe
+  sha512:
+    required: true
+    description: Of the zip file, from SHA512-SUMS.txt of the release
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/godot
+        key: godot-${{ inputs.sha512 }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -fsSL --retry 3 -o godot.zip "https://github.com/godotengine/godot/releases/download/$VERSION-stable/Godot_v$VERSION-stable_$BUILD.zip"
+        test "$(openssl dgst -sha512 -r godot.zip | cut -d ' ' -f 1)" = "$SHA512"
+        if [ "$RUNNER_OS" = Windows ]; then
+          7z x -y "-o$(cygpath -w ~/godot)" godot.zip > /dev/null
+        else
+          unzip -q godot.zip -d ~/godot
+        fi
+        rm godot.zip
+      env:
+        VERSION: ${{ inputs.version }}
+        BUILD: ${{ inputs.build }}
+        SHA512: ${{ inputs.sha512 }}
+    - shell: bash
+      run: |
+        if [ "$RUNNER_OS" = Linux ]; then
+          sudo apt-get update -q
+          sudo apt-get install -qy xvfb libgl1-mesa-dri libglx-mesa0 libegl1 libxcursor1 libxinerama1 libxrandr2 libxi6
+          echo "GODOT_PATH=$(ls ~/godot/Godot_v*)" >> "$GITHUB_ENV"
+        elif [ "$RUNNER_OS" = Windows ]; then
+          echo "GODOT_PATH=$(cygpath -m ~/godot/Godot_v*_console.exe)" >> "$GITHUB_ENV"
+        else
+          echo "GODOT_PATH=$HOME/godot/Godot.app/Contents/MacOS/Godot" >> "$GITHUB_ENV"
+        fi
