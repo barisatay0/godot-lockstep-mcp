@@ -55,7 +55,10 @@ def find_project(start: Path) -> Path:
     for folder in (start, *start.parents):
         if (folder / "project.godot").is_file():
             return folder.resolve()
-    raise GameError(f"no project.godot in {start} or above it; pass --project or set GODOT_PROJECT")
+    below = [file.parent for file in start.glob("*/project.godot")]
+    if len(below) == 1:
+        return below[0].resolve()
+    raise GameError(f"no project.godot in {start} or above it; make one with create_project, pass --project or set GODOT_PROJECT")
 
 
 def load_project(root: Path) -> Project:

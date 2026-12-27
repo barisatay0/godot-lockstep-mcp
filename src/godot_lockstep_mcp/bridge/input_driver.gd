@@ -12,6 +12,8 @@ const MOUSE_BUTTONS: Dictionary = {
 var window: Window
 ## How often something other than the agent released a held input, by name.
 var lost: Dictionary = {}
+## True while the agent's own mouse motion goes to the game.
+var is_moving_mouse: bool = false
 
 var _held: Dictionary = {}
 
@@ -61,8 +63,12 @@ func move_mouse(pixels: Vector2) -> void:
 	event.global_position = event.position
 	event.relative = pixels
 	event.screen_relative = pixels
+	# Motion that already waits would be merged with this one.
+	Input.flush_buffered_events()
+	is_moving_mouse = true
 	Input.parse_input_event(event)
 	Input.flush_buffered_events()
+	is_moving_mouse = false
 
 
 func _is_down(input: String) -> bool:

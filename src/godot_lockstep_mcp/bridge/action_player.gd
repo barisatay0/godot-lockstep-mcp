@@ -4,6 +4,8 @@ extends RefCounted
 const RuntimeBridge = preload("runtime_bridge.gd")
 const LiveScript = preload("live_script.gd")
 const UiInspector = preload("ui_inspector.gd")
+const FilmStrip = preload("film_strip.gd")
+const SoundListener = preload("sound_listener.gd")
 
 const MAX_SAMPLES: int = 60
 const SAMPLE_EVERY_FRAMES: int = 15
@@ -42,8 +44,13 @@ func act(params: Dictionary) -> Dictionary:
 	var every: int = maxi(ceili(float(total) / MAX_SAMPLES), SAMPLE_EVERY_FRAMES)
 	var run: Dictionary = {"frames": 0, "met": false, "look": Vector2.ZERO, "condition": null, "step_met": false}
 	var samples: Array = []
+	var film: FilmStrip = FilmStrip.new(bridge.get_window(), int(params["film"])) if params.has("film") else null
+	var sounds: SoundListener = SoundListener.new(bridge.get_tree())
 	bridge.on_frame = func() -> bool:
 		run["frames"] = int(run["frames"]) + 1
+		sounds.listen()
+		if film != null:
+			film.watch(int(run["frames"]), bridge.fps)
 		if track != null and int(run["frames"]) % every == 0:
 			samples.append([snappedf(float(run["frames"]) / bridge.fps, 0.01), track.call(&"run")])
 		run["met"] = until != null and bool(until.call(&"run"))
@@ -106,6 +113,11 @@ func act(params: Dictionary) -> Dictionary:
 		bridge.input.lost = {}
 	if track != null:
 		result["track"] = samples
+	var heard: Dictionary = sounds.finish()
+	if not heard.is_empty():
+		result["sounds"] = heard
+	if film != null and film.save(str(params["film_path"])) == OK:
+		result["film_seconds"] = film.times
 	result["state"] = bridge.ask_probe(&"snapshot", [bridge.get_tree()])
 	return {"result": result, "record": record}
 

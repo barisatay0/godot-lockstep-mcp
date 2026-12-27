@@ -2,7 +2,7 @@ extends Logger
 ## Collects script errors, engine errors and warnings with their script position, so every answer of the
 ## bridge can carry what went wrong during it. Called from any thread.
 
-const MAX_KEPT: int = 200
+const MAX_KEPT: int = 500
 
 var _mutex: Mutex = Mutex.new()
 var _entries: Array[Dictionary] = []
@@ -23,6 +23,16 @@ func _log_error(function: String, file: String, line: int, code: String, rationa
 	if _entries.size() < MAX_KEPT:
 		_entries.append(entry)
 	_mutex.unlock()
+
+
+## Errors so far, without warnings.
+func count_errors() -> int:
+	_mutex.lock()
+	var count: int = 0
+	for entry: Dictionary in _entries:
+		count += int(entry["type"] != "warning")
+	_mutex.unlock()
+	return count
 
 
 ## Everything since the last call. The same message is listed once, with a count.

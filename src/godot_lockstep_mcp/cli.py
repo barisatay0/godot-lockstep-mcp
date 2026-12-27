@@ -15,8 +15,7 @@ from .server import serve
 from .session import GameSession
 from .setup import CLIENTS, set_up
 from .tools import run_tool
-
-RENDERERS = ("forward_plus", "mobile", "gl_compatibility")
+from .workshop import RENDERERS, create_project
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -34,6 +33,13 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--mode", choices=MODES, help="how the game runs by default; online for games that need a server")
     init.add_argument("--probe", action="store_true", help="add an example probe script, which tells the agent about your game")
     init.add_argument("--local", action="store_true", help="run this copy of the server instead of the published one")
+
+    new = commands.add_parser("new", help="make an empty Godot project and connect it to your MCP client")
+    new.add_argument("folder", type=Path)
+    new.add_argument("--name", help="the game's title (default: the folder's name)")
+    new.add_argument("--renderer", choices=RENDERERS, default="gl_compatibility")
+    new.add_argument("--client", choices=CLIENTS, default="claude", help="whose settings file to write (default: claude)")
+    new.add_argument("--local", action="store_true", help="run this copy of the server instead of the published one")
 
     doctor = commands.add_parser("doctor", parents=[project], help="check that everything the server needs is there")
     doctor.add_argument("--play", action="store_true", help="also start the game")
@@ -77,6 +83,12 @@ def main() -> None:
     try:
         if arguments.command == "init":
             set_up(find_project(folder), arguments.client, arguments.mode, arguments.probe, arguments.local)
+            passed = True
+        elif arguments.command == "new":
+            folder = arguments.folder.resolve()
+            create_project(folder, arguments.name or folder.name, arguments.renderer, (1280, 720))
+            print(f"new project in {folder}")
+            set_up(folder, arguments.client, None, False, arguments.local)
             passed = True
         elif arguments.command == "doctor":
             passed = examine(folder, arguments.play)

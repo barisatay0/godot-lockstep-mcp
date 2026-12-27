@@ -11,10 +11,11 @@ const WARNINGS: String = "debug/gdscript/warnings/"
 static var _ignore_line: String = ""
 
 
-## An object with [code]run()[/code], or null when it does not compile. [param body] is indented by tabs.
-static func compile(body: String, tree: SceneTree) -> RefCounted:
+## An object with [code]run()[/code], or null when it does not compile. [param body] is indented by tabs;
+## [param extra] is more code for the class.
+static func compile(body: String, tree: SceneTree, extra: String = "") -> RefCounted:
 	var script: GDScript = GDScript.new()
-	script.source_code = HEAD % _ignore_warnings() + body + TAIL
+	script.source_code = HEAD % _ignore_warnings() + body + TAIL + extra
 	if script.reload() != OK:
 		return null
 	var made: RefCounted = script.new()

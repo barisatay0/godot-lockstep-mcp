@@ -1,0 +1,58 @@
+[gd_scene format=3 uid="uid://4yby4y30quxj"]
+
+[ext_resource type="Script" path="res://game/game.gd" id="1_dakft"]
+[ext_resource type="PackedScene" path="res://game/player.tscn" id="2_u5opy"]
+[ext_resource type="AudioStream" path="res://sounds/catch.res" id="4_l8g03"]
+[ext_resource type="AudioStream" path="res://sounds/hit.res" id="5_j8tme"]
+[ext_resource type="AudioStream" path="res://sounds/win.res" id="6_3vho3"]
+
+[node name="Game" type="Node2D" unique_id=1530822852]
+script = ExtResource("1_dakft")
+
+[node name="Creatures" type="Node2D" parent="." unique_id=350649006]
+
+[node name="Player" parent="." unique_id=1903796944 instance=ExtResource("2_u5opy")]
+position = Vector2(640, 520)
+
+[node name="Catch" type="AudioStreamPlayer" parent="." unique_id=1467092047]
+stream = ExtResource("4_l8g03")
+
+[node name="Hit" type="AudioStreamPlayer" parent="." unique_id=1497092815]
+stream = ExtResource("5_j8tme")
+
+[node name="Win" type="AudioStreamPlayer" parent="." unique_id=2112584821]
+stream = ExtResource("6_3vho3")
+
+[node name="Ui" type="CanvasLayer" parent="." unique_id=456968499]
+
+[node name="Hud" type="Label" parent="Ui" unique_id=61688451]
+offset_left = 28.0
+offset_top = 18.0
+offset_right = 28.0
+offset_bottom = 18.0
+theme_override_font_sizes/font_size = 26
+
+[node name="Panel" type="CenterContainer" parent="Ui" unique_id=2102935926]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+
+[node name="Box" type="VBoxContainer" parent="Ui/Panel" unique_id=73126918]
+layout_mode = 2
+theme_override_constants/separation = 22
+
+[node name="Title" type="Label" parent="Ui/Panel/Box" unique_id=59090235]
+layout_mode = 2
+theme_override_font_sizes/font_size = 72
+horizontal_alignment = 1
+
+[node name="Text" type="Label" parent="Ui/Panel/Box" unique_id=1479118547]
+layout_mode = 2
+theme_override_font_sizes/font_size = 24
+horizontal_alignment = 1
+
+[node name="Play" type="Button" parent="Ui/Panel/Box" unique_id=2071169472]
+custom_minimum_size = Vector2(260, 64)
+layout_mode = 2
+size_flags_horizontal = 4
+theme_override_font_sizes/font_size = 28

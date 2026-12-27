@@ -82,6 +82,7 @@ func _ready() -> void:
 		return
 	if is_unattended:
 		get_window().unfocusable = true
+		get_window().window_input.connect(_on_window_input)
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	get_window().close_requested.connect(func() -> void: _is_closing = true)
 	get_tree().physics_frame.connect(_on_physics_frame)
@@ -128,6 +129,17 @@ func get_frames_left() -> int:
 func ask_probe(method: StringName, arguments: Array) -> Variant:
 	var asked: Object = probe if probe != null and probe.has_method(method) else _default_probe
 	return asked.callv(method, arguments)
+
+
+## While the agent turns the view the mouse is captured, and then the game would also get the movements of
+## whoever works here. This signal comes before the game sees the event.
+func _on_window_input(event: InputEvent) -> void:
+	var motion: InputEventMouseMotion = event as InputEventMouseMotion
+	if motion != null and is_looking and not input.is_moving_mouse:
+		motion.relative = Vector2.ZERO
+		motion.screen_relative = Vector2.ZERO
+		motion.velocity = Vector2.ZERO
+		motion.screen_velocity = Vector2.ZERO
 
 
 func _setting(key: String) -> String:

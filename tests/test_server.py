@@ -180,7 +180,7 @@ class HelperTest(unittest.TestCase):
     def test_project_is_found_from_a_subfolder(self) -> None:
         self.assertEqual(find_project(DEMO / "deep" / "er"), DEMO)
         with self.assertRaises(GameError):
-            find_project(DEMO.parent)
+            find_project(DEMO.parent.parent)
 
     def test_project_settings_and_config(self) -> None:
         self.assertEqual(load_project(DEMO).ticks_per_second, 120)

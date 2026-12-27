@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "about": "A simple bot plays all three nights and wins.",
+  "start": {
+    "speed": 0
+  },
+  "steps": [
+    {
+      "check": {
+        "name": "the menu is up",
+        "expression": "scene.state == 0"
+      }
+    },
+    {
+      "eval": {
+        "code": "\nseed(7)\n# Plays with real inputs: to the nearest firefly, away from owls that come close.\ntree.physics_frame.connect(func():\n    var game = tree.current_scene\n    if game == null or game.state != 1:\n        return\n    var me = game.player.position\n    var wish = Vector2.ZERO\n    var nearest = INF\n    for creature in game.creatures.get_children():\n        var way = creature.position - me\n        if creature is Firefly and way.length() < nearest:\n            nearest = way.length()\n            wish = way.normalized()\n    for creature in game.creatures.get_children():\n        var way = creature.position - me\n        if creature is Owl and way.length() < 150.0:\n            wish -= way.normalized() * 220.0 / maxf(way.length(), 40.0)\n    for pair in [[\"left\", -wish.x], [\"right\", wish.x], [\"up\", -wish.y], [\"down\", wish.y]]:\n        Input.action_press(pair[0], clampf(pair[1], 0.0, 1.0)))\n"
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "click": "Play"
+          },
+          {
+            "until": "scene.night == 2",
+            "seconds": 45
+          }
+        ]
+      }
+    },
+    {
+      "check": {
+        "name": "the first night is won",
+        "expression": "scene.score > 80 and scene.hearts > 0",
+        "show": "scene.score"
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "until": "scene.state == 2",
+            "seconds": 90
+          },
+          {
+            "seconds": 0.1
+          }
+        ]
+      }
+    },
+    {
+      "check": {
+        "name": "the game is won",
+        "expression": "scene.night == 3 and scene.left == 0"
+      }
+    },
+    {
+      "check": {
+        "name": "the record is kept",
+        "expression": "FileAccess.file_exists('user://best.cfg') and scene.best == scene.score"
+      }
+    }
+  ]
+}

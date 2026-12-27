@@ -11,20 +11,26 @@ from typing import Any, Callable
 from .project import MODES, GameError
 from .scenario import CLICK_SECONDS
 from .session import GameSession
+from .workshop import PLATFORMS, RENDERERS, Docs, create_project, export
 
 MAX_ACT_SECONDS = 600.0
 TAP_SECONDS = 0.1
 WITHIN_SECONDS = 1.0
 INLINE_SHOT_WIDTH = 960
 INSTRUCTIONS = (
-    "Plays and inspects a running Godot game. In stepped mode (default) the game is frozen between calls: time "
+    "Makes, plays and inspects Godot games. In stepped mode (default) the game is frozen between calls: time "
     "passes only in act, click, eval (while it awaits, or with frames) and perf. Typical loop: start, act with "
     "'until', read the returned state, stop. Do a whole sequence in one act call (clicks, typing, waiting, driving) "
     "and pass screenshot: true when the look matters, instead of separate calls. A game that talks to a server "
     "loses it while frozen: start it in online mode, where time runs on between calls. Answers list the errors and "
     "warnings Godot raised since the previous one under 'errors'. Saves and settings live in a separate test "
     "profile, never the player's own. To keep what you played as a test: start with fresh_profile, state what must be "
-    "true with check, then save_scenario."
+    "true with check, then save_scenario. "
+    "To make a game: create_project; write scripts as files and scenes with build; look an API up with docs instead of "
+    "guessing; run check_project after every change; then play it. Get one small loop playable from start to end first, "
+    "with menu, goal, failure and restart, and grow it from there. Judge it as a player would: look at pictures, at film for "
+    "movement and at 'sounds' in act answers. A picture shows the last drawn frame, one tick behind the state. Save a scenario for each thing that works, so later changes cannot break it "
+    "unnoticed. Finish with export."
 )
 
 
@@ -87,6 +93,8 @@ TOOLS: list[dict[str, Any]] = [
                                          "root, scene, autoloads. E.g. 'scene.get_node(\"Player\").is_on_floor()'."},
         "track": _TEXT | {"description": "GDScript expression sampled over time (at most 60 values)."},
         "keep_holding": _BOOL | {"description": "Leave the last inputs pressed for the next call."},
+        "film": _INT | {"minimum": 2, "maximum": 12, "description": "Return about so many pictures of the whole call in one "
+                                                                    "image, to judge movement and animation."},
     } | _SHOT, ("steps",))),
     _tool("screenshot", "The current frame as an image. Costs no game time.", _schema({
         "max_width": _INT | {"description": "Default 1280."},
@@ -125,6 +133,25 @@ TOOLS: list[dict[str, Any]] = [
     _tool("perf", "Times of real frames, without VSync and the game's own frame limit: whole frame, main thread (scripts and "
                   "physics), rendering, GPU. Also draw calls and memory. Says so when something else limits the frame rate.",
           _schema({"frames": _INT | {"description": "Default 300."}})),
+    _tool("create_project", "Start a new, empty Godot project.", _schema({
+        "name": _TEXT | {"description": "The game's title."},
+        "folder": _TEXT | {"description": "Below the folder the server runs in. Default: that folder itself."},
+        "renderer": {"enum": list(RENDERERS), "description": "Default gl_compatibility, which runs everywhere, also in a browser. "
+                                                             "forward_plus for demanding 3D."},
+        "width": _INT, "height": _INT}, ("name",))),
+    _tool("docs", "The API of the installed Godot version: a class (Timer), a member (Timer.start, or part of a name: "
+                  "CharacterBody3D.floor) or words to search for.", _schema({"query": _TEXT}, ("query",)), True),
+    _tool("check_project", "Load every script, scene, resource and shader without starting the game, and list what is wrong.",
+          _schema({}), True),
+    _tool("build", "Run GDScript in the project without a window, to make scenes, resources and settings. Besides Godot's API: "
+                   "save_scene(node, path) saves a node with all its children, "
+                   "open_scene(path) opens one to change and save again, instance(path) gives one to put into another scene, "
+                   "save(resource, path), set_setting(name, value), "
+                   "add_input(action, [\"Space\", \"mouse:left\", \"joy:0\", \"axis:0+\"]), add_autoload(name, path).", _schema({
+        "code": _TEXT | {"description": "Statements; await works."}}, ("code",))),
+    _tool("export", "Build the game for players into build/<platform>. Needs Godot's export templates.", _schema({
+        "platform": {"enum": list(PLATFORMS), "description": "Default: this computer's."},
+        "debug": _BOOL})),
     _tool("logs", "Raw Godot output, also after a crash.", _schema({
         "lines": _INT | {"description": "Default 50."}, "filter": _TEXT}), True),
 ]
@@ -186,8 +213,38 @@ def _act(session: GameSession, a: dict[str, Any]) -> Answer:
         steps.append(sent)
     if seconds > MAX_ACT_SECONDS:
         raise GameError(f"{seconds:.0f} s is too long for one call (at most {MAX_ACT_SECONDS:.0f} s)")
-    params = {key: a[key] for key in ("until", "track", "keep_holding") if key in a}
-    return session.request("act", params | {"steps": steps}, timeout=60.0 + seconds * 4.0)
+    params = {key: a[key] for key in ("until", "track", "keep_holding", "film") if key in a}
+    path = session.new_shot_path(".jpg")
+    answer = session.request("act", params | {"steps": steps, "film_path": path.as_posix()}, timeout=60.0 + seconds * 4.0)
+    if path.is_file():
+        answer["image"] = path.read_bytes()
+        path.unlink()
+    return answer
+
+
+def _create_project(session: GameSession, a: dict[str, Any]) -> Answer:
+    base = session.start_folder
+    folder = (base / a.get("folder", "")).resolve()
+    if not folder.is_relative_to(base.resolve()):
+        raise GameError(f"folder must be inside {base}")
+    size = (int(a.get("width", 1280)), int(a.get("height", 720)))
+    made = create_project(folder, a["name"], a.get("renderer", "gl_compatibility"), size)
+    session.move_to(folder)
+    return {"result": {"project": str(folder), "files": made}}
+
+
+_docs = Docs()
+
+
+def _check_project(session: GameSession, _: dict[str, Any]) -> Answer:
+    answer = session.job("check")
+    for error in answer.get("errors", []):
+        error.pop("stack", None)  # Only shows how the check itself got there.
+    return answer
+
+
+def _build(session: GameSession, a: dict[str, Any]) -> Answer:
+    return session.job("build", body=to_script_body(a["code"]))
 
 
 def _screenshot(session: GameSession, a: dict[str, Any]) -> Answer:
@@ -253,7 +310,9 @@ def _plain(method: str) -> Callable[[GameSession, dict[str, Any]], Answer]:
 _HANDLERS: dict[str, Callable[[GameSession, dict[str, Any]], Answer]] = {
     "start": _start, "stop": _stop, "act": _act, "screenshot": _screenshot, "click": _click, "eval": _eval, "check": _check,
     "save_scenario": _save_scenario, "logs": _logs, "state": _plain("state"), "ui": _plain("ui"), "tree": _plain("tree"),
-    "perf": _plain("perf"),
+    "perf": _plain("perf"), "create_project": _create_project, "check_project": _check_project, "build": _build,
+    "docs": lambda _, a: {"result": _docs.look_up(a["query"])},
+    "export": lambda session, a: export(session.open_project().root, a.get("platform", ""), bool(a.get("debug"))),
 }
 
 
@@ -275,7 +334,7 @@ def call_tool(session: GameSession, name: str, arguments: dict[str, Any]) -> lis
         session.recorder.note_time(int(error.record.get("frames", 0)), session.fps)
         raise
     session.recorder.note(name, arguments, answer, session.fps, session.mode)
-    if arguments.get("screenshot") is True:
+    if arguments.get("screenshot") is True and "image" not in answer:
         answer["image"] = _screenshot(session, {"max_width": INLINE_SHOT_WIDTH})["image"]
     content = [{"type": "text", "text": _to_text(answer)}]
     if "image" in answer:

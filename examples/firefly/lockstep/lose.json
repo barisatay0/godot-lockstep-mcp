@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "about": "Whoever stands still loses, and can play again.",
+  "start": {
+    "speed": 0
+  },
+  "steps": [
+    {
+      "eval": {
+        "code": "seed(7)"
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "click": "Play"
+          },
+          {
+            "until": "scene.state == 2",
+            "seconds": 45
+          },
+          {
+            "seconds": 0.1
+          }
+        ]
+      }
+    },
+    {
+      "check": {
+        "name": "standing still loses all hearts",
+        "expression": "scene.hearts == 0"
+      }
+    },
+    {
+      "act": {
+        "steps": [
+          {
+            "click": "Play again"
+          }
+        ]
+      }
+    },
+    {
+      "check": {
+        "name": "a new round starts fresh",
+        "expression": "scene.state == 1 and scene.hearts == 3 and scene.score == 0"
+      }
+    }
+  ]
+}

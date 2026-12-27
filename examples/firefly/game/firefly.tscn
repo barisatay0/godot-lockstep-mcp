@@ -1,0 +1,12 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://game/firefly.gd" id="1_kq5om"]
+
+[sub_resource type="CircleShape2D" id="CircleShape2D_mpktp"]
+radius = 16.0
+
+[node name="" type="Area2D" unique_id=1032326727]
+script = ExtResource("1_kq5om")
+
+[node name="CollisionShape2D" type="CollisionShape2D" parent="." unique_id=1411896937]
+shape = SubResource("CircleShape2D_mpktp")

@@ -2,8 +2,7 @@
 
 [![tests](https://github.com/barisatay0/godot-lockstep-mcp/actions/workflows/tests.yml/badge.svg)](https://github.com/barisatay0/godot-lockstep-mcp/actions/workflows/tests.yml)
 
-An [MCP](https://modelcontextprotocol.io/) server that lets an AI agent play, inspect and measure your running
-Godot game. **The game stands still while the agent thinks.**
+An [MCP](https://modelcontextprotocol.io/) server that lets an AI agent make, play, inspect and measure Godot games. **The game stands still while the agent thinks.**
 
 ![An agent types a name, drives a car into a parking bay, checks the result and saves it as a test](docs/demo.gif)
 
@@ -12,9 +11,11 @@ agent says "hold the throttle until the speed is above 30, for at most 10 second
 many frames, and freezes again.
 
 - **Frozen between calls.** One frame is one physics tick, and time passes only when a tool asks for it.
+- **From an empty folder to a build.** The agent creates the project, builds scenes in Godot itself, looks up the API of
+  your Godot version, checks every file and exports the game.
 - **What was played becomes a test.** The agent saves it, and you or your build machine repeat it without an agent.
 - **Online games too.** A server does not wait for a frozen player, so `online` mode lets time run on between calls.
-- **Nothing in your game.** No addon, no autoload, no change to `project.godot`.
+- **Nothing in your game.** No addon and no autoload. Playing changes no file of yours; only `build` and `export` do.
 - **Your saves are safe.** The game runs with its own `user://` folder. If that ever fails, the server stops the game.
 - **Errors come with the answer.** Every reply lists the script errors and warnings raised since the last one, with
   file, line and backtrace.
@@ -87,6 +88,16 @@ use the `*_console.exe`: it passes the game's output on.
 | `logs` | Raw Godot output, also after a crash |
 | `stop` | Closes the game |
 
+And to make a game:
+
+| Tool | What it does |
+|---|---|
+| `create_project` | Starts an empty project |
+| `docs` | Looks up classes, methods, properties and signals of the installed Godot version |
+| `check_project` | Loads every script, scene, resource and shader and lists what is broken, in well under a second for small projects |
+| `build` | Runs GDScript in the project without a window, to make scenes, resources, input actions and settings |
+| `export` | Builds the game for Windows, Linux, macOS or the web into `build/` |
+
 One `act` call can start a game and drive off:
 
 ```json
@@ -104,6 +115,30 @@ One `act` call can start a game and drive off:
 
 Inputs are input map actions (`jump`), keys (`key:W`) or mouse buttons (`mouse:left`). With `"screenshot": true` the
 picture comes with the answer; `start`, `click` and `eval` can do that too.
+
+An agent sees no movement in a single picture and hears nothing. `"film": 6` returns about six moments of the call side
+by side, and the answer names the sounds that started.
+
+## Make a game from nothing
+
+```
+uvx --from git+https://github.com/barisatay0/godot-lockstep-mcp godot-lockstep-mcp new my-game --name "My Game"
+```
+
+Open that folder in your client and describe the game. The agent writes scripts as files and makes scenes with `build`:
+
+```gdscript
+var player = CharacterBody2D.new()
+player.set_script(load("res://player.gd"))
+save_scene(player, "res://player.tscn")
+add_input("jump", ["Space", "joy:0"])
+```
+
+[Firefly Dusk](examples/firefly) was made this way, sounds included: a small game with a menu, three nights, winning,
+losing and a saved record. Two scenarios win and lose it again after every change to this repository.
+
+`export` needs Godot's export templates (in the editor: Editor > Manage Export Templates). It uses the project's own
+preset for a platform, or adds a simple one to `export_presets.cfg`. Signing, store pages and phones are up to you.
 
 ## Tests without an agent
 
@@ -164,7 +199,8 @@ one-time token; the game itself opens no port.
 Godot runs with `--fixed-fps` set to your physics rate, and the bridge holds the main thread at the start of a frame
 until a command needs frames. When the server goes away, the game closes.
 
-A project that Godot has never imported, such as a fresh clone, is imported first. As in the editor, that creates the
+A project that Godot has never imported, such as a fresh clone, is imported first, and so are assets and class names
+that changed since. As in the editor, that creates the
 `.godot` folder and any missing `.import` and `.uid` files.
 
 ## Limits
@@ -180,7 +216,7 @@ A project that Godot has never imported, such as a fresh clone, is imported firs
 
 ## Security
 
-`eval` runs any GDScript the agent sends, with the rights of your user account. Use it with agents and projects you
+`eval` and `build` run any GDScript the agent sends, with the rights of your user account. Use it with agents and projects you
 trust, as you would a terminal.
 
 ## Development
@@ -188,6 +224,8 @@ trust, as you would a terminal.
 ```
 python tests/test_server.py      # protocol and server, without Godot
 python tests/test_commands.py    # scenarios, init, doctor and run, without Godot
+python tests/test_workshop.py    # making, docs and export, without Godot
+python tests/make_check.py       # makes a tiny game from an empty folder and plays it, about 20 s
 python tests/live_check.py       # plays tests/demo_project in a real window, about 30 s
 ```
 

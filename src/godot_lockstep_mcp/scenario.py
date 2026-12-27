@@ -79,6 +79,7 @@ class Recorder:
         if not answer["result"].get("until_met", True):
             del a["until"]
         a.pop("track", None)
+        a.pop("film", None)
         if a["steps"]:
             self._steps.append({"act": a})
 

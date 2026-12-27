@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.0 - 2026-12-26
+
+An agent can now make a game from an empty folder to an exported build.
+
+### Added
+
+- `create_project` starts an empty project; the command `new` does the same and connects it to your client.
+- `docs` looks classes, methods, properties and signals up in the installed Godot version.
+- `check_project` finds broken scripts, scenes, resources and shaders without starting the game.
+- `build` runs GDScript in the project to make scenes, resources, input actions and settings, so that nobody has to
+  write `.tscn` files by hand.
+- `act` with `film` returns several moments in one picture, to judge movement.
+- `act` tells which sounds started and how loud it got.
+- `export` builds the game for Windows, Linux, macOS and the web.
+- The example game `examples/firefly`, made with these tools.
+
+### Changed
+
+- New or changed assets and class names are imported before the game starts.
+- A single project one folder below the start is found.
+
+### Fixed
+
+- While the agent turned the view, the person's own mouse movements turned it as well.
+
 ## 0.3.0 - 2026-12-26
 
 ### Added

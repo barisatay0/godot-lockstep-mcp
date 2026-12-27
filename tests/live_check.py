@@ -18,6 +18,7 @@ from typing import Any, Callable
 REPO = Path(__file__).resolve().parents[1]
 DEMO = REPO / "tests" / "demo_project"
 PLAYER = 'scene.get_node("Player")'
+OTHER_MOUSE = "(func(e): e.relative = Vector2(500, 0); Input.parse_input_event(e)).call(InputEventMouseMotion.new())"
 SIX_MS_OF_WORK = """
 # Not a sleep: some systems stretch those a lot.
 var work = func():
@@ -189,6 +190,8 @@ def main() -> int:
 
         client.tool("act", steps=[{"seconds": 0.5, "look": [300, 0]}])
         check("mouse look turns by exactly 300 px", abs(value("scene.yaw_deg") - 30.0) < 0.01)
+        client.tool("act", steps=[{"seconds": 0.5, "look": [300, 0]}], track=OTHER_MOUSE)
+        check("somebody else's mouse does not turn the view", abs(value("scene.yaw_deg") - 60.0) < 0.01)
         check("the real mouse is free again", value("Input.mouse_mode == Input.MOUSE_MODE_VISIBLE") is True)
 
         listed = client.tool("ui", interactive_only=True)["text"].splitlines()

@@ -22,6 +22,7 @@ from typing import Any
 
 from .project import MODES, GameError, Project, find_godot, find_project, load_project
 from .scenario import Recorder
+from .workshop import import_state, run_job
 
 HOST_SCENE = Path(__file__).resolve().parent / "bridge" / "host.tscn"
 ENV_PREFIX = "GODOT_LOCKSTEP_"
@@ -110,8 +111,10 @@ class GameSession:
             clear_profile(profile)
         self.log.clear()
         is_new = not project.was_imported
-        if reimport or is_new:
-            self._import(godot, strict=reimport)
+        if reimport:
+            self._import(godot, strict=True)
+        else:
+            self._import_if_due(godot)
         token = secrets.token_hex(16)
         with socket.create_server(("127.0.0.1", 0)) as listener:
             command = [str(godot), "--path", str(project.root), "--windowed", "--resolution", f"{size[0]}x{size[1]}",
@@ -137,6 +140,39 @@ class GameSession:
                 self.stop()
                 raise
         return is_new
+
+    def open_project(self) -> Project:
+        self.project = load_project(find_project(self._start_folder))
+        return self.project
+
+    def move_to(self, folder: Path) -> None:
+        """Works on another project from now on."""
+        self.stop()
+        self._start_folder = folder
+        self.open_project()
+
+    @property
+    def start_folder(self) -> Path:
+        return self._start_folder
+
+    def job(self, method: str, **arguments: Any) -> dict[str, Any]:
+        """Runs a job of the workshop on the project, whether or not the game runs."""
+        project = self.open_project()
+        self._import_if_due(find_godot())
+        profile = self.work_dir() / "workshop-profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        return run_job(project.root, profile_environment(profile), method, **arguments)
+
+    def _import_if_due(self, godot: Path) -> None:
+        """New assets and class names are unknown to a running game until Godot has imported them."""
+        now, stamp = import_state(self.project.root), self.work_dir() / "imported"
+        known = stamp.read_text(encoding="utf-8") if stamp.is_file() else ""
+        if not self.project.was_imported or (known and known != now):
+            self._import(godot, strict=False)
+        elif known:
+            return
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(now, encoding="utf-8")
 
     def _import(self, godot: Path, strict: bool) -> None:
         """Runs Godot's import. Script errors only count when strict: the game reports them itself when it starts."""

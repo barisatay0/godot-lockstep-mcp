@@ -1,0 +1,12 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://game/owl.gd" id="1_mopjr"]
+
+[sub_resource type="CircleShape2D" id="CircleShape2D_llaw1"]
+radius = 20.0
+
+[node name="" type="Area2D" unique_id=310656500]
+script = ExtResource("1_mopjr")
+
+[node name="CollisionShape2D" type="CollisionShape2D" parent="." unique_id=1053393275]
+shape = SubResource("CircleShape2D_llaw1")
