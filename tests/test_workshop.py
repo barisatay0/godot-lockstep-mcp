@@ -142,6 +142,15 @@ class ExportTest(WorkshopTest):
         with mock.patch.object(workshop, "run_godot", side_effect=godot):
             return workshop.export(root, platform, False), calls[0]
 
+    def test_a_wrong_configuration_is_explained_in_full(self) -> None:
+        reason = "Cannot export for universal or arm64 if ETC2 ASTC texture format is disabled."
+        output = ('ERROR: Cannot export project with preset "x" due to configuration errors:\n'
+                  f"{reason}\n\n   at: _fs_changed (editor/editor_node.cpp:1401)\nsomething else\n")
+        with self.assertRaises(GameError) as raised:
+            self.export(self.make(), "macos", output, 1)
+        self.assertIn(reason, str(raised.exception))
+        self.assertNotIn("something else", str(raised.exception))
+
     def test_a_preset_is_added_once(self) -> None:
         root = self.make(name="My: Game!")
         answer, call = self.export(root, "linux")

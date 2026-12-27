@@ -67,6 +67,7 @@ window/stretch/aspect="expand"
 [rendering]
 
 renderer/rendering_method="{renderer}"
+textures/vram_compression/import_etc2_astc=true
 ''',
         "main.tscn": '[gd_scene format=3]\n\n[node name="Main" type="Node"]\n',
         ".gitignore": ".godot/\n/build/\n",
@@ -256,7 +257,7 @@ def export(root: Path, platform: str, is_debug: bool) -> dict[str, Any]:
     before = target.stat().st_mtime_ns if target.is_file() else 0
     output, code = run_godot(["--headless", "--path", str(root), "--export-debug" if is_debug else "--export-release", preset,
                               str(target)], root, EXPORT_TIMEOUT_S)
-    problems = [line.strip() for line in output.splitlines() if re.search(r"ERROR|WARNING|export template|not found", line)]
+    problems = _export_problems(output)
     if code != 0 or not target.is_file() or target.stat().st_mtime_ns == before:
         hint = ""
         if "template" in output.lower():
@@ -269,6 +270,17 @@ def export(root: Path, platform: str, is_debug: bool) -> dict[str, Any]:
     if is_new:
         result["added_preset"] = preset
     return {"result": result} | ({"note": "\n".join(problems[:10])} if problems else {})
+
+
+def _export_problems(output: str) -> list[str]:
+    """The errors and warnings, with the lines in which Godot explains a wrong configuration."""
+    problems: list[str] = []
+    is_explaining = False
+    for line in map(str.strip, output.splitlines()):
+        is_explaining = bool(line) and not line.startswith("at: ") and (is_explaining or line.endswith("configuration errors:"))
+        if (is_explaining or re.search(r"ERROR|WARNING|export template|not found", line)) and line not in problems:
+            problems.append(line)
+    return problems
 
 
 def _preset_for(text: str, godot_name: str) -> str:
@@ -284,7 +296,7 @@ def _new_preset(number: int, name: str, godot_name: str, root: Path) -> str:
     probe = json.loads(config.read_text(encoding="utf-8")).get("probe", "") if config.is_file() else ""
     left_out = ", ".join(["godot_lockstep.json", "lockstep/*", *([probe.removeprefix("res://")] if probe else [])])
     options = {"Windows Desktop": "binary_format/embed_pck=true\n", "Linux": "binary_format/embed_pck=true\n",
-               "macOS": 'application/bundle_identifier="com.example.game"\n'}.get(godot_name, "")
+               "macOS": 'application/bundle_identifier="com.example.game"\n', "Web": "variant/thread_support=false\n"}[godot_name]
     return f'''
 [preset.{number}]
 
