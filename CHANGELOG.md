@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 - 2026-12-26
+## 0.4.0 - 2026-12-27
 
 An agent can now make a game from an empty folder to an exported build.
 
