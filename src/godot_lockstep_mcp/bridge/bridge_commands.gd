@@ -51,7 +51,7 @@ func execute(method: String, params: Dictionary) -> Dictionary:
 		"perf":
 			var meter: PerfMeter = PerfMeter.new()
 			meter.bridge = bridge
-			return await meter.measure(int(params.get("frames", 300)))
+			return await meter.measure(clampi(int(params.get("frames", 300)), 10, 10000))
 		"quit":
 			bridge.get_tree().quit.call_deferred()
 			return {"result": "closing"}
@@ -61,12 +61,17 @@ func execute(method: String, params: Dictionary) -> Dictionary:
 func _wait_for_scene(params: Dictionary) -> Dictionary:
 	bridge.speed = float(params.get("speed", 2.0))
 	var wanted: String = bridge.target_scene
+	if wanted.is_empty():
+		return {"error": "the project has no main_scene; pass 'scene' to start"}
 	var opened: Callable = func() -> bool:
 		var scene: Node = bridge.get_tree().current_scene
-		return scene != null and scene.scene_file_path == wanted and scene.is_node_ready()
-	bridge.on_frame = opened
-	await bridge.advance(int(params.get("max_frames", 3600)))
-	bridge.on_frame = Callable()
+		return scene != null and scene.is_node_ready() and (scene.scene_file_path == wanted \
+				or (not bridge.host_scene_path.is_empty() and not scene.scene_file_path.is_empty() \
+				and scene.scene_file_path != bridge.host_scene_path))
+	if not bool(opened.call()):
+		bridge.on_frame = opened
+		await bridge.advance(int(params.get("max_frames", 3600)))
+		bridge.on_frame = Callable()
 	if not bool(opened.call()):
 		return {"error": "the scene %s did not open" % wanted}
 	var size: Array = params.get("window", [])
@@ -113,22 +118,39 @@ func _screenshot(params: Dictionary) -> Dictionary:
 		return {"error": "no picture (headless?)"}
 	var canvas: Vector2 = bridge.get_window().get_visible_rect().size
 	if params.has("region"):
-		var region: Array = params["region"]
+		var region: Variant = params["region"]
+		if not (region is Array) or (region as Array).size() != 4:
+			return {"error": "'region' must be [x, y, width, height]"}
+		if canvas.x <= 0.0 or canvas.y <= 0.0:
+			return {"error": "the canvas has zero size"}
+		var rect_values: Array = region as Array
 		var scale: Vector2 = Vector2(image.get_size()) / canvas
-		var wanted: Rect2 = Rect2(float(region[0]), float(region[1]), float(region[2]), float(region[3]))
+		var wanted: Rect2 = Rect2(float(rect_values[0]), float(rect_values[1]), float(rect_values[2]), float(rect_values[3]))
 		var cut: Rect2i = Rect2i(Rect2(wanted.position * scale, wanted.size * scale)) \
 				.intersection(Rect2i(Vector2i.ZERO, image.get_size()))
 		if not cut.has_area():
 			return {"error": "the region is outside the canvas %s" % canvas}
 		image = image.get_region(cut)
-	var width: int = int(params.get("max_width", 1280))
+	var save_as: String = str(params["save_as"]) if params.has("save_as") and params["save_as"] != null else ""
+	if not save_as.is_empty():
+		var save_failed: Error = _save_image(image, save_as)
+		if save_failed != OK:
+			return {"error": "could not write %s (%s)" % [save_as, error_string(save_failed)]}
+	var width: int = maxi(int(params.get("max_width", 1280)), 1)
 	if image.get_width() > width:
-		image.resize(width, roundi(float(image.get_height()) * width / image.get_width()), Image.INTERPOLATE_LANCZOS)
+		image.resize(width, maxi(roundi(float(image.get_height()) * width / image.get_width()), 1), Image.INTERPOLATE_LANCZOS)
 	var path: String = str(params["path"])
-	var failed: Error = image.save_png(path) if path.ends_with(".png") else image.save_jpg(path, JPEG_QUALITY)
+	var failed: Error = _save_image(image, path)
 	if failed != OK:
 		return {"error": "could not write %s (%s)" % [path, error_string(failed)]}
-	return {"result": {"path": path, "image_size": image.get_size(), "canvas_size": canvas}}
+	var result: Dictionary = {"path": path, "image_size": image.get_size(), "canvas_size": canvas}
+	if not save_as.is_empty():
+		result["saved_as"] = save_as
+	return {"result": result}
+
+
+static func _save_image(image: Image, path: String) -> Error:
+	return image.save_png(path) if path.to_lower().ends_with(".png") else image.save_jpg(path, JPEG_QUALITY)
 
 
 func _eval(params: Dictionary) -> Dictionary:

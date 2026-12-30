@@ -10,6 +10,7 @@ import json
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -20,12 +21,13 @@ if TYPE_CHECKING:
 
 FOLDER = "lockstep"
 FORMAT = 1
-START_KEYS = ("scene", "mode", "renderer", "width", "height", "speed", "game_args")
+START_KEYS = ("scene", "mode", "renderer", "width", "height", "speed", "seed", "game_args")
 STEP_TOOLS = ("act", "check", "eval", "screenshot")
 CLICK_SECONDS = 0.35
 """Game time after a click, unless told otherwise: long enough for most menus to react."""
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 _VARIABLE = re.compile(r"\$\{(\w+)\}")
+_TARGETS = ("click", "click_at", "hover", "hover_at")
 
 Call = Callable[[str, dict[str, Any]], dict[str, Any]]
 """Runs one tool and returns its {result, errors?}."""
@@ -57,11 +59,16 @@ class Recorder:
         elif name == "act":
             self._add_act(a, answer, record, fps)
         elif name == "click":
-            step = {key: a[key] for key in ("text", "within") if key in a}
+            step = {key: a[key] for key in ("text", "within", "button", "double") if key in a}
+            if a.get("hover") is True and "hover" not in record and "hover_at" not in record:
+                record = {("hover" if key == "click" else "hover_at" if key == "click_at" else key): value
+                          for key, value in record.items()}
             self._steps.append({"act": {"steps": [self._lasting(step, record) | {"seconds": a.get("wait_seconds", CLICK_SECONDS)}]}})
         elif name == "check" and answer["result"]["passed"]:
             self._steps.append({"check": a})
         elif name == "eval" and a.get("code"):
+            if "frames" not in a and int(record.get("frames", 0)) > 0:
+                a["frames"] = int(record["frames"])
             self._steps.append({"eval": a})
         elif name in ("eval", "perf"):
             self.note_time(int(record.get("frames", 0)), fps)
@@ -85,8 +92,8 @@ class Recorder:
 
     def _lasting(self, step: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
         """The step with a target that another run finds, and without a typed password."""
-        step = {key: value for key, value in step.items() if key not in ("click", "click_at") or key in record}
-        step |= {key: record[key] for key in ("click", "click_at") if key in record}
+        step = {key: value for key, value in step.items() if key not in _TARGETS or key in record}
+        step |= {key: record[key] for key in _TARGETS if key in record}
         if record.get("secret"):
             self._secrets += 1
             enter = "\n" if step["text"].endswith("\n") else ""
@@ -167,7 +174,15 @@ def describe(tool: str, a: dict[str, Any]) -> str:
     if tool == "act":
         parts = []
         for step in a.get("steps", []):
-            done = [f"click {step.get('click') or step['click_at']}"] if "click" in step or "click_at" in step else []
+            done = []
+            if "click" in step or "click_at" in step:
+                done.append(f"click {step.get('click') or step['click_at']}")
+            if "hover" in step or "hover_at" in step:
+                done.append(f"hover {step.get('hover') or step['hover_at']}")
+            if "drag_from" in step or "drag_to" in step:
+                done.append(f"drag {step.get('drag_from')} -> {step.get('drag_to')}")
+            if "scroll" in step:
+                done.append(f"scroll {step['scroll']}")
             done += [f"hold {' + '.join(step['hold'])}"] if step.get("hold") else []
             done += [f"until {step['until']}"] if step.get("until") else []
             parts.append(", ".join(done) or ("type" if "text" in step else "wait"))
@@ -182,6 +197,7 @@ class Runner:
     def __init__(self, session: GameSession, call: Call, output: Path, overrides: dict[str, Any],
                  say: Callable[[str], None] = print) -> None:
         self._session, self._call, self._output, self._overrides, self._say = session, call, output, overrides, say
+        self.results: list[dict[str, Any]] = []
 
     def run(self, path: Path) -> bool:
         began, self._name = time.monotonic(), path.stem
@@ -190,9 +206,13 @@ class Runner:
             scenario = load(path)
         except GameError as error:
             self._say(f"  FAIL  {error}")
+            self.results.append({
+                "name": self._name, "path": str(path), "passed": False,
+                "seconds": round(time.monotonic() - began, 3), "steps": 0, "failures": [str(error)],
+            })
             return False
         self._allowed = [str(text) for text in scenario.get("allow_errors", [])]
-        failures = 0
+        step_failures: list[str] = []
         plan = [("start", scenario.get("start", {}) | self._overrides | {"fresh_profile": True})]
         plan += [next(iter(step.items())) for step in scenario["steps"]]
         for tool, arguments in plan:
@@ -202,22 +222,31 @@ class Runner:
             self._say(f"  {'FAIL' if problem else 'ok  '}  {label}")
             if problem:
                 self._say("        " + problem.replace("\n", "\n        "))
-                failures += 1
-                if failures == 1:
+                step_failures.append(f"{label}: {problem}")
+                if len(step_failures) == 1:
                     self._keep_evidence()
                 if is_fatal:
                     break
         self._session.stop()
-        self._say(f"  {'failed' if failures else 'passed'} in {time.monotonic() - began:.1f} s\n")
-        return failures == 0
+        elapsed = time.monotonic() - began
+        self.results.append({
+            "name": self._name, "path": str(path), "passed": not step_failures,
+            "seconds": round(elapsed, 3), "steps": len(scenario["steps"]), "failures": step_failures,
+        })
+        self._say(f"  {'failed' if step_failures else 'passed'} in {elapsed:.1f} s\n")
+        return not step_failures
 
     def _play(self, tool: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         """What went wrong, if anything, and whether the steps after it still make sense."""
         try:
             if tool == "screenshot":
+                shot_name = arguments.get("name", "shot")
+                if not isinstance(shot_name, str) or not _NAME.fullmatch(shot_name):
+                    raise GameError("screenshot name may hold letters, digits, '-' and '_'")
                 self._output.mkdir(parents=True, exist_ok=True)
-                target = self._output / f"{self._name}-{arguments.get('name', 'shot')}.jpg"
-                answer = self._session.request("screenshot", {"path": target.as_posix()})
+                target = self._output / f"{self._name}-{shot_name}.jpg"
+                params = {key: arguments[key] for key in ("region", "max_width") if key in arguments}
+                answer = self._session.request("screenshot", params | {"path": target.as_posix()})
             else:
                 answer = self._call(tool, fill_in(arguments))
         except GameError as error:
@@ -244,3 +273,34 @@ class Runner:
             self._say(f"        see {picture}\n        and {log}")
         except GameError:
             self._say(f"        see {log}")
+
+
+def write_report(path: Path, results: list[dict[str, Any]]) -> None:
+    """Writes scenario results as JUnit XML (.xml) or pretty JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    total = len(results)
+    passed = sum(1 for item in results if item["passed"])
+    failed = total - passed
+    if path.suffix.lower() == ".xml":
+        total_time = sum(float(item.get("seconds", 0.0)) for item in results)
+        suite = ET.Element("testsuite", {
+            "name": "godot-lockstep",
+            "tests": str(total),
+            "failures": str(failed),
+            "time": f"{total_time:.3f}",
+        })
+        for item in results:
+            case = ET.SubElement(suite, "testcase", {
+                "name": str(item["name"]),
+                "classname": "godot-lockstep",
+                "time": f"{float(item.get('seconds', 0.0)):.3f}",
+            })
+            if not item["passed"]:
+                messages = [str(text) for text in item.get("failures", [])]
+                failure = ET.SubElement(case, "failure", {"message": messages[0] if messages else "failed"})
+                failure.text = "\n".join(messages)
+        ET.indent(suite)
+        path.write_bytes(ET.tostring(suite, encoding="utf-8", xml_declaration=True) + b"\n")
+        return
+    summary = {"passed": passed, "failed": failed, "total": total, "scenarios": results}
+    path.write_bytes((json.dumps(summary, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))

@@ -15,17 +15,32 @@ var _log: ErrorLog = ErrorLog.new()
 
 func _ready() -> void:
 	OS.add_logger(_log)
-	var job: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(OS.get_environment(JOB_VARIABLE)))
+	var job_path: String = OS.get_environment(JOB_VARIABLE)
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(job_path)) if not job_path.is_empty() else null
+	if not (parsed is Dictionary):
+		push_error("Lockstep: invalid workshop job at %s" % job_path)
+		OS.remove_logger(_log)
+		get_tree().quit(1)
+		return
+	var job: Dictionary = parsed as Dictionary
 	var answer: Dictionary = {}
-	match str(job["method"]):
+	match str(job.get("method", "")):
 		"check":
 			answer = _check()
 		"build":
-			answer = await _build(str(job["body"]))
+			answer = await _build(str(job.get("body", "")))
+		_:
+			answer = {"error": "unknown workshop method '%s'" % str(job.get("method", ""))}
 	var errors: Array[Dictionary] = _log.take()
 	if not errors.is_empty():
 		answer["errors"] = errors
-	var file: FileAccess = FileAccess.open(str(job["answer"]), FileAccess.WRITE)
+	var answer_path: String = str(job["answer"]) if job.has("answer") and job["answer"] != null else ""
+	var file: FileAccess = FileAccess.open(answer_path, FileAccess.WRITE) if not answer_path.is_empty() else null
+	if file == null:
+		push_error("Lockstep: could not write workshop answer to %s" % answer_path)
+		OS.remove_logger(_log)
+		get_tree().quit(1)
+		return
 	file.store_string(JSON.stringify(JsonValues.encode(answer, -4)))
 	file.close()
 	OS.remove_logger(_log)
@@ -41,6 +56,23 @@ func _check() -> Dictionary:
 		var loaded: Resource = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REUSE)
 		if loaded == null or _log.count_errors() > errors_before or (loaded is GDScript and not _compiles(loaded as GDScript)):
 			broken.append(path)
+	var main_scene: String = str(ProjectSettings.get_setting("application/run/main_scene", ""))
+	if not main_scene.is_empty() and not ResourceLoader.exists(main_scene):
+		push_error("application/run/main_scene points to missing resource: %s" % main_scene)
+		if not (main_scene in broken):
+			broken.append(main_scene)
+	for property: Dictionary in ProjectSettings.get_property_list():
+		var setting: String = str(property["name"])
+		if not setting.begins_with("autoload/"):
+			continue
+		var raw_value: Variant = ProjectSettings.get_setting(setting, "")
+		if raw_value == null:
+			continue
+		var autoload_path: String = str(raw_value).trim_prefix("*")
+		if not autoload_path.is_empty() and not ResourceLoader.exists(autoload_path):
+			push_error("%s points to missing resource: %s" % [setting, autoload_path])
+			if not (autoload_path in broken):
+				broken.append(autoload_path)
 	return {"result": {"checked": paths.size(), "broken": broken}}
 
 

@@ -16,8 +16,14 @@ func set_setting(name: String, value: Variant) -> void:
 	kit.set_setting(name, value)
 func add_input(action: String, inputs: Array) -> void:
 	kit.add_input(action, inputs)
+func remove_input(action: String) -> void:
+	kit.remove_input(action)
 func add_autoload(name: String, path: String) -> void:
 	kit.set_setting("autoload/" + name, "*" + path)
+func remove_autoload(name: String) -> void:
+	kit.remove_autoload(name)
+func set_main_scene(path: String) -> void:
+	kit.set_main_scene(path)
 """
 const DEADZONE: float = 0.2
 const MOUSE_BUTTONS: Dictionary = {
@@ -40,8 +46,11 @@ func open(path: String, state: PackedScene.GenEditState) -> Node:
 	return scene.instantiate(state)
 
 
-## Saves a node with all its children as a scene, and frees it.
+## Saves a node with all its children as a scene, and frees it if outside the tree.
 func save_scene(node: Node, path: String) -> void:
+	if not path.begins_with("res://"):
+		push_error("path must start with res://: %s" % path)
+		return
 	if str(node.name).is_empty():
 		node.name = path.get_file().get_basename().to_pascal_case()
 	_own(node, node)
@@ -51,10 +60,14 @@ func save_scene(node: Node, path: String) -> void:
 		push_error("could not pack %s: %s" % [path, error_string(failed)])
 	else:
 		save(scene, path)
-	node.free()
+	if not node.is_inside_tree():
+		node.free()
 
 
 func save(resource: Resource, path: String) -> void:
+	if not path.begins_with("res://"):
+		push_error("path must start with res://: %s" % path)
+		return
 	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
 	# Outside the editor Godot saves without the uid, which other scenes may refer to.
 	var uid: int = _uid_of(path)
@@ -88,6 +101,24 @@ func add_input(action: String, inputs: Array) -> void:
 	set_setting("input/" + action, {"deadzone": DEADZONE, "events": events})
 
 
+func remove_input(action: String) -> void:
+	set_setting("input/" + action, null)
+
+
+func remove_autoload(name: String) -> void:
+	set_setting("autoload/" + name, null)
+
+
+func set_main_scene(path: String) -> void:
+	if not path.begins_with("res://"):
+		push_error("main_scene must start with res://: %s" % path)
+		return
+	if not FileAccess.file_exists(path):
+		push_error("main_scene does not exist: %s" % path)
+		return
+	set_setting("application/run/main_scene", path)
+
+
 func finish() -> void:
 	if not _has_new_settings:
 		return
@@ -111,12 +142,13 @@ func _event_for(input: String) -> InputEvent:
 		var pad: InputEventJoypadButton = InputEventJoypadButton.new()
 		pad.button_index = name.to_int() as JoyButton
 		return pad
-	if kind == "axis" and name.length() > 1 and name.right(1) in ["+", "-"]:
+	if kind == "axis" and name.length() > 1 and name.right(1) in ["+", "-"] and name.left(-1).is_valid_int():
 		var stick: InputEventJoypadMotion = InputEventJoypadMotion.new()
 		stick.axis = name.left(-1).to_int() as JoyAxis
 		stick.axis_value = 1.0 if name.ends_with("+") else -1.0
 		return stick
-	var code: Key = OS.find_keycode_from_string(input)
+	var key_name: String = input.trim_prefix("key:") if input.begins_with("key:") else input
+	var code: Key = OS.find_keycode_from_string(key_name)
 	if code == KEY_NONE:
 		return null
 	var key: InputEventKey = InputEventKey.new()
@@ -129,9 +161,11 @@ func _uid_of(path: String) -> int:
 	if not FileAccess.file_exists(path):
 		return ResourceUID.INVALID_ID
 	if path.get_extension() in ["tscn", "tres"]:
-		var head: String = FileAccess.open(path, FileAccess.READ).get_line()
-		if head.contains("uid=\""):
-			return ResourceUID.text_to_id(head.get_slice("uid=\"", 1).get_slice("\"", 0))
+		var file: FileAccess = FileAccess.open(path, FileAccess.READ)
+		if file != null:
+			var head: String = file.get_line()
+			if head.contains("uid=\""):
+				return ResourceUID.text_to_id(head.get_slice("uid=\"", 1).get_slice("\"", 0))
 	return ResourceLoader.get_resource_uid(path)
 
 
@@ -152,5 +186,4 @@ func _own(node: Node, root: Node) -> void:
 			if str(child.name).begins_with("@"):
 				child.name = _readable_name(child)
 			child.owner = root
-		if child.scene_file_path.is_empty():
-			_own(child, root)
+		_own(child, root)

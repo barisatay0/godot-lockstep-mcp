@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -19,9 +20,9 @@ from unittest import mock
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SOURCE))
 
-from godot_lockstep_mcp import __version__, doctor, setup  # noqa: E402
+from godot_lockstep_mcp import __version__, cli, doctor, setup  # noqa: E402
 from godot_lockstep_mcp.project import GameError, find_godot  # noqa: E402
-from godot_lockstep_mcp.scenario import Recorder, Runner, describe, fill_in, load  # noqa: E402
+from godot_lockstep_mcp.scenario import Recorder, Runner, describe, fill_in, load, write_report  # noqa: E402
 
 
 class FolderTest(unittest.TestCase):
@@ -95,6 +96,37 @@ class RecorderTest(FolderTest):
         with self.assertRaises(GameError):
             recorder.save(self.root, "x")
         recorder.save(self.root, "x", overwrite=True)
+
+    def test_seed_eval_frames_and_rich_clicks_are_recorded(self) -> None:
+        recorder = Recorder()
+        recorder.note("start", {"scene": "world", "seed": 42, "fresh_profile": True}, {"result": {}}, 60, "stepped")
+        recorder.note("eval", {"code": "spawn()", "screenshot": True}, {"result": {}, "record": {"frames": 2}}, 60, "stepped")
+        recorder.note("eval", {"code": "tick()", "frames": 5}, {"result": {}, "record": {"frames": 5}}, 60, "stepped")
+        recorder.note("click", {"target": "#3", "button": "right", "double": True, "wait_seconds": 0.5},
+                      {"result": {}, "record": {"click": "Inventory"}}, 60, "stepped")
+        recorder.note("click", {"target": "#4", "hover": True},
+                      {"result": {}, "record": {"hover": "TooltipBtn"}}, 60, "stepped")
+        recorder.note("click", {"target": "#5", "hover": True},
+                      {"result": {}, "record": {"click": "FallbackBtn"}}, 60, "stepped")
+        recorder.note("click", {"target": "#6", "hover": True},
+                      {"result": {}, "record": {"hover_at": [12, 34]}}, 60, "stepped")
+        recorder.note("click", {"target": "#7", "hover": False},
+                      {"result": {}, "record": {"click": "Play"}}, 60, "stepped")
+        recorder.note("act", {"steps": [{"hover": "#9"}]},
+                      {"result": {}, "record": {"clicks": {"0": {"hover_at": [50, 60]}}, "done": 1, "extra_frames": 0}}, 60, "stepped")
+        recorder.save(self.root, "rich")
+        scenario = load(self.root / "lockstep" / "rich.json")
+        self.assertEqual(scenario["start"], {"scene": "world", "seed": 42})
+        self.assertEqual(scenario["steps"], [
+            {"eval": {"code": "spawn()", "frames": 2}},
+            {"eval": {"code": "tick()", "frames": 5}},
+            {"act": {"steps": [{"button": "right", "double": True, "click": "Inventory", "seconds": 0.5}]}},
+            {"act": {"steps": [{"hover": "TooltipBtn", "seconds": 0.35}]}},
+            {"act": {"steps": [{"hover": "FallbackBtn", "seconds": 0.35}]}},
+            {"act": {"steps": [{"hover_at": [12, 34], "seconds": 0.35}]}},
+            {"act": {"steps": [{"click": "Play", "seconds": 0.35}]}},
+            {"act": {"steps": [{"hover_at": [50, 60]}]}},
+        ])
 
 
 class FakeSession:
@@ -175,6 +207,79 @@ class RunnerTest(FolderTest):
     def test_steps_are_described_in_words(self) -> None:
         self.assertEqual(describe("act", {"steps": [{"click": "Play"}, {"hold": {"gas": 1, "left": 1}, "until": "won"}, {}]}),
                          "act: click Play; hold gas + left, until won; wait")
+        self.assertEqual(
+            describe("act", {"steps": [
+                {"hover": "Help"}, {"hover_at": [10, 20]}, {"drag_from": [1, 2], "drag_to": [3, 4]}, {"scroll": -3},
+            ]}),
+            "act: hover Help; hover [10, 20]; drag [1, 2] -> [3, 4]; scroll -3",
+        )
+
+    def test_screenshot_forwards_options_and_rejects_bad_names(self) -> None:
+        class ShotSession(FakeSession):
+            def __init__(self) -> None:
+                super().__init__()
+                self.requests: list[tuple[str, dict[str, Any]]] = []
+
+            def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+                self.requests.append((method, params))
+                return {"result": {}}
+
+        path = self.root / "shots.json"
+        path.write_text(json.dumps({"format": 1, "start": {}, "steps": [
+            {"screenshot": {"name": "hud_1", "region": [10, 20, 100, 50], "max_width": 640}},
+        ]}), encoding="utf-8")
+        session = ShotSession()
+        runner = Runner(session, lambda _n, _a: {"result": {}}, self.root / "out", {}, lambda _s: None)  # type: ignore[arg-type]
+        self.assertTrue(runner.run(path))
+        self.assertEqual(len(session.requests), 1)
+        method, params = session.requests[0]
+        self.assertEqual(method, "screenshot")
+        self.assertEqual(params["region"], [10, 20, 100, 50])
+        self.assertEqual(params["max_width"], 640)
+        self.assertEqual(Path(params["path"]), self.root / "out" / "shots-hud_1.jpg")
+
+        bad = self.root / "bad_shot.json"
+        bad.write_text(json.dumps({"format": 1, "start": {}, "steps": [
+            {"screenshot": {"name": "../evil"}},
+        ]}), encoding="utf-8")
+        bad_session = ShotSession()
+        bad_runner = Runner(bad_session, lambda _n, _a: {"result": {}}, self.root / "out", {}, lambda _s: None)  # type: ignore[arg-type]
+        self.assertFalse(bad_runner.run(bad))
+        # Only evidence screenshot (bad_shot-failed.jpg) may be requested, never ../evil.
+        self.assertTrue(all("evil" not in req[1].get("path", "") for req in bad_session.requests))
+        self.assertIn("letters, digits", bad_runner.results[0]["failures"][0])
+
+    def test_results_and_write_report_xml_and_json(self) -> None:
+        ok_path = self.root / "alpha.json"
+        ok_path.write_text(json.dumps({"format": 1, "start": {}, "steps": [{"check": {"expression": "ok"}}]}), encoding="utf-8")
+        fail_path = self.root / "beta.json"
+        fail_path.write_text(json.dumps({"format": 1, "start": {}, "steps": [{"check": {"expression": "nope"}}]}), encoding="utf-8")
+        answers = [{"result": {}}, {"result": {"passed": True}}, {"result": {}}, {"result": {"passed": False}}]
+        runner = Runner(FakeSession(), lambda _n, _a: answers.pop(0), self.root / "out", {}, lambda _s: None)  # type: ignore[arg-type]
+        self.assertTrue(runner.run(ok_path))
+        self.assertFalse(runner.run(fail_path))
+        self.assertEqual(len(runner.results), 2)
+        self.assertEqual((runner.results[0]["name"], runner.results[0]["passed"], runner.results[0]["steps"]), ("alpha", True, 1))
+        self.assertEqual((runner.results[1]["name"], runner.results[1]["passed"]), ("beta", False))
+        self.assertEqual(len(runner.results[1]["failures"]), 1)
+
+        xml_path = self.root / "reports" / "junit.xml"
+        write_report(xml_path, runner.results)
+        suite = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+        self.assertEqual((suite.tag, suite.attrib["name"], suite.attrib["tests"], suite.attrib["failures"]),
+                         ("testsuite", "godot-lockstep", "2", "1"))
+        cases = suite.findall("testcase")
+        self.assertEqual([case.attrib["name"] for case in cases], ["alpha", "beta"])
+        self.assertIsNone(cases[0].find("failure"))
+        failure = cases[1].find("failure")
+        self.assertIsNotNone(failure)
+        self.assertIn("nope is false", failure.attrib["message"])
+
+        json_path = self.root / "reports" / "summary.json"
+        write_report(json_path, runner.results)
+        summary = json.loads(json_path.read_text(encoding="utf-8"))
+        self.assertEqual((summary["passed"], summary["failed"], summary["total"]), (1, 1, 2))
+        self.assertEqual([item["name"] for item in summary["scenarios"]], ["alpha", "beta"])
 
 
 class InitTest(FolderTest):
@@ -263,6 +368,62 @@ class CommandLineTest(FolderTest):
         self.assertEqual(self.run_it("--project", str(self.root), "init").returncode, 0)
         self.assertTrue((self.root / ".mcp.json").is_file())
 
+    def test_run_finds_project_from_scenario_filter_seed_and_report(self) -> None:
+        lockstep = self.root / "lockstep"
+        lockstep.mkdir()
+        (lockstep / "Park.json").write_text(json.dumps({"format": 1, "start": {}, "steps": []}), encoding="utf-8")
+        (lockstep / "Drive.json").write_text(json.dumps({"format": 1, "start": {}, "steps": []}), encoding="utf-8")
+
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        outside_path = Path(outside.name).resolve()
+
+        seen_projects: list[Path] = []
+        seen_calls: list[tuple[str, dict[str, Any]]] = []
+
+        class StubSession:
+            def __init__(self, project_folder: Path, profile: str = "") -> None:
+                seen_projects.append(project_folder)
+
+            def stop(self) -> None:
+                pass
+
+        def stub_run_tool(_session: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            seen_calls.append((name, arguments))
+            return {"result": {}}
+
+        clean_env = {k: v for k, v in os.environ.items() if k != "GODOT_PROJECT"}
+        # 1. Explicit scenario from outside the project root falls back to finding project from scenario's parent.
+        report_xml = outside_path / "out.xml"
+        args = cli._parser().parse_args(["run", str(lockstep / "Park.json"), "--seed", "7", "--report", str(report_xml)])
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(cli, "GameSession", StubSession), \
+                mock.patch.object(cli, "run_tool", stub_run_tool), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(cli._run(outside_path, args))
+        self.assertEqual(seen_projects, [self.root])
+        self.assertEqual(seen_calls, [("start", {"seed": 7, "fresh_profile": True})])
+        suite = ET.fromstring(report_xml.read_text(encoding="utf-8"))
+        self.assertEqual((suite.attrib["tests"], suite.attrib["failures"]), ("1", "0"))
+
+        # 2. --filter matches project scenarios case-insensitively and writes JSON report.
+        seen_projects.clear()
+        seen_calls.clear()
+        report_json = outside_path / "out.json"
+        args = cli._parser().parse_args(["run", "--filter", "park", "--report", str(report_json)])
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+                mock.patch.object(cli, "GameSession", StubSession), \
+                mock.patch.object(cli, "run_tool", stub_run_tool), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(cli._run(self.root, args))
+        summary = json.loads(report_json.read_text(encoding="utf-8"))
+        self.assertEqual([item["name"] for item in summary["scenarios"]], ["Park"])
+
+        # 3. --filter with no matching scenarios raises GameError.
+        args = cli._parser().parse_args(["run", "--filter", "nonexistent"])
+        with self.assertRaisesRegex(GameError, "--filter"):
+            cli._run(self.root, args)
+
 
 class FindGodotTest(unittest.TestCase):
     def test_the_newest_version_wins(self) -> None:
@@ -274,6 +435,19 @@ class FindGodotTest(unittest.TestCase):
             with mock.patch("godot_lockstep_mcp.project._USUAL_PLACES", places), mock.patch.dict(os.environ, clean, clear=True), \
                     mock.patch("godot_lockstep_mcp.project.shutil.which", return_value=None):
                 self.assertEqual(find_godot().name, "Godot_v4.10.1-stable_win64")
+
+    def test_local_bin_finds_godot_and_ignores_mcp_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            local_bin = Path(home) / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            (local_bin / "godot-lockstep-mcp").touch()
+            clean = {key: value for key, value in os.environ.items() if key != "GODOT_PATH"} | {"HOME": home}
+            with mock.patch.dict(os.environ, clean, clear=True), \
+                    mock.patch("godot_lockstep_mcp.project.shutil.which", return_value=None):
+                with self.assertRaises(GameError):
+                    find_godot()
+                (local_bin / "godot").touch()
+                self.assertEqual(find_godot(), local_bin / "godot")
 
 
 if __name__ == "__main__":

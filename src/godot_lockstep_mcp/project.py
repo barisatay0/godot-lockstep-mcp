@@ -77,7 +77,7 @@ def load_project(root: Path) -> Project:
         raise GameError(f"{CONFIG_NAME}: 'scenes' must be an object and 'probe' a string")
     if mode not in MODES:
         raise GameError(f"{CONFIG_NAME}: 'mode' must be one of {', '.join(MODES)}")
-    return Project(root, int(ticks.group(1)) if ticks else DEFAULT_TICKS, scenes, probe, str(mode))
+    return Project(root, max(1, int(ticks.group(1))) if ticks else DEFAULT_TICKS, scenes, probe, str(mode))
 
 
 def find_godot() -> Path:
@@ -91,7 +91,8 @@ def find_godot() -> Path:
             return Path(found)
     for folder, pattern in _USUAL_PLACES:
         # The newest version first.
-        found_here = sorted(Path(os.path.expandvars(folder)).expanduser().glob(pattern), key=_version_in, reverse=True)
+        found_here = sorted((p for p in Path(os.path.expandvars(folder)).expanduser().glob(pattern) if p.is_file()),
+                            key=_version_in, reverse=True)
         if found_here:
             return found_here[0]
     raise GameError("Godot was not found; set GODOT_PATH to the executable (on Windows the *_console.exe)")
@@ -105,8 +106,20 @@ _USUAL_PLACES = (
     ("%ProgramFiles%/Godot", "Godot_v*_console.exe"),
     ("/Applications", "Godot*.app/Contents/MacOS/Godot"),
     ("~/Applications", "Godot*.app/Contents/MacOS/Godot"),
+    ("/opt/homebrew/bin", "godot"),
+    ("/opt/homebrew/bin", "godot4"),
+    ("/usr/local/bin", "godot"),
+    ("/usr/local/bin", "godot4"),
     ("~/.local/bin", "Godot_v*_linux*"),
+    ("~/.local/bin", "godot"),
+    ("~/.local/bin", "godot4"),
+    ("~/.local/share/godot", "Godot_v*_linux*"),
+    ("~/bin", "Godot_v*_linux*"),
+    ("~/bin", "godot"),
+    ("~/bin", "godot4"),
     ("/opt/godot", "Godot_v*_linux*"),
+    ("~/.local/share/Steam/steamapps/common/Godot Engine", "Godot_v*_linux*"),
+    ("~/.local/share/Steam/steamapps/common/Godot Engine", "godot.x11*"),
 )
 
 

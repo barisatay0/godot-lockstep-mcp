@@ -37,8 +37,15 @@ def _call(session: GameSession, params: dict[str, Any]) -> dict[str, Any]:
     name = params.get("name")
     if name not in {tool["name"] for tool in TOOLS}:
         raise RpcError(INVALID_PARAMS, f"unknown tool: {name}")
+    raw_arguments = params.get("arguments")
+    if raw_arguments is None:
+        arguments: dict[str, Any] = {}
+    elif isinstance(raw_arguments, dict):
+        arguments = raw_arguments
+    else:
+        raise RpcError(INVALID_PARAMS, "arguments must be an object")
     try:
-        return {"content": call_tool(session, name, params.get("arguments") or {}), "isError": False}
+        return {"content": call_tool(session, name, arguments), "isError": False}
     except GameError as error:
         return {"content": [{"type": "text", "text": str(error)}], "isError": True}
     except Exception:  # A broken tool must not take the server (and the game) down.
@@ -53,7 +60,14 @@ def handle(session: GameSession, message: Any) -> dict[str, Any] | None:
         return _error(None, INVALID_REQUEST, "not a JSON-RPC request")
     if "id" not in message:
         return None
-    method, params = message["method"], message.get("params") or {}
+    raw_params = message.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _error(message["id"], INVALID_PARAMS, "params must be an object")
+    method = message["method"]
     try:
         if method == "initialize":
             result: dict[str, Any] = _initialize(params)

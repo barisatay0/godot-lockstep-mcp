@@ -5,11 +5,12 @@ import os
 import platform
 import re
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
 from . import __version__
-from .project import CONFIG_NAME, GameError, find_godot, find_project, godot_version, load_project
+from .project import CONFIG_NAME, GameError, Project, find_godot, find_project, godot_version, load_project
 from .session import GameSession
 from .setup import CLIENTS, SERVER_NAME, uses_network
 from .tools import run_tool
@@ -61,15 +62,20 @@ def _examine_project(root: Path, say: Callable[[str, str], None], attempt: Calla
     settings = (root / "project.godot").read_text(encoding="utf-8", errors="replace")
     if not re.search(r"^run/main_scene=", settings, re.MULTILINE):
         say(WARN, "the project has no main scene, so start always needs a scene")
-    if project := attempt(lambda: load_project(root)):
-        for name in project.scenes:  # type: ignore[attr-defined]
-            attempt(lambda name=name: project.resolve_scene(name))  # type: ignore[misc]
-        probe = project.probe  # type: ignore[attr-defined]
+    if ticks_match := re.search(r"^common/physics_ticks_per_second=(.*)$", settings, re.MULTILINE):
+        raw_ticks = ticks_match.group(1).split(";", 1)[0].strip()
+        if not re.fullmatch(r"[0-9]+", raw_ticks) or int(raw_ticks) <= 0:
+            say(WARN, f"project.godot sets common/physics_ticks_per_second={raw_ticks!r}; expected a positive integer")
+    project = attempt(lambda: load_project(root))
+    if isinstance(project, Project):
+        for name in project.scenes:
+            attempt(partial(project.resolve_scene, name))
+        probe = project.probe
         if probe and not (root / probe.removeprefix("res://")).is_file():
             say(FAIL, f"{CONFIG_NAME}: the probe {probe} does not exist")
-        if not project.was_imported:  # type: ignore[attr-defined]
+        if not project.was_imported:
             say(WARN, "Godot has never imported this project; the first start does that and takes longer")
-        if project.mode == "stepped" and uses_network(root):  # type: ignore[attr-defined]
+        if project.mode == "stepped" and uses_network(root):
             say(WARN, "the game seems to use the network; if a server drops frozen players, set \"mode\": \"online\" in " + CONFIG_NAME)
     connected = [name for name, _ in CLIENTS.values() if (root / name).is_file()
                  and SERVER_NAME in (root / name).read_text(encoding="utf-8", errors="replace")]

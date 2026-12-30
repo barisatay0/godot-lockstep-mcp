@@ -17,6 +17,13 @@ static func inspect(root: Node, params: Dictionary) -> Dictionary:
 		result["truncated"] = "only %d lines; use path, depth or filter" % MAX_LINES
 	if bool(params.get("properties", false)):
 		result["properties"] = _properties_of(start)
+		var groups: PackedStringArray = PackedStringArray()
+		for group: StringName in start.get_groups():
+			var name: String = String(group)
+			if not name.begins_with("_"):
+				groups.append(name)
+		if not groups.is_empty():
+			result["groups"] = groups
 	return {"result": result}
 
 

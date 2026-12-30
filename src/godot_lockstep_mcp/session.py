@@ -22,7 +22,7 @@ from typing import Any
 
 from .project import MODES, GameError, Project, find_godot, find_project, load_project
 from .scenario import Recorder
-from .workshop import import_state, run_job
+from .workshop import _IMPORTED, import_state, run_job
 
 HOST_SCENE = Path(__file__).resolve().parent / "bridge" / "host.tscn"
 ENV_PREFIX = "GODOT_LOCKSTEP_"
@@ -69,9 +69,53 @@ def _kill(pid: int) -> None:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
         return
     try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _needs_initial_import(root: Path) -> bool:
+    """True if an already-imported project has assets or class_name scripts newer than Godot's cache."""
+    cache = next((root / folder / "global_script_class_cache.cfg" for folder in (".godot", "godot")
+                  if (root / folder / "global_script_class_cache.cfg").is_file()), None)
+    if cache is None:
+        return True
+    cache_mtime = cache.stat().st_mtime_ns
+    folders = [str(root)]
+    while folders:
+        try:
+            entries = list(os.scandir(folders.pop()))
+        except OSError:
+            continue
+        if any(entry.name == ".gdignore" for entry in entries):
+            continue
+        names = {entry.name for entry in entries}
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                if not entry.name.startswith("."):
+                    folders.append(entry.path)
+                continue
+            ending = os.path.splitext(entry.name)[1].lower()
+            if ending in _IMPORTED and ending != ".import":
+                if f"{entry.name}.import" not in names:
+                    return True
+                try:
+                    if entry.stat().st_mtime_ns > os.stat(entry.path + ".import").st_mtime_ns:
+                        return True
+                except OSError:
+                    continue
+            elif ending == ".gd":
+                try:
+                    if entry.stat().st_mtime_ns > cache_mtime:
+                        with open(entry.path, "rb") as file:
+                            if b"class_name" in file.read():
+                                return True
+                except OSError:
+                    continue
+    return False
 
 
 class GameSession:
@@ -83,12 +127,14 @@ class GameSession:
         self.mode = MODES[0]
         self.project = Project(start_folder)
         self._process: subprocess.Popen[str] | None = None
+        self._log_thread: threading.Thread | None = None
         self._socket: socket.socket | None = None
         self._received = b""
         self._game_pid = 0
         self._next_id = 0
         self._shots = 0
         self.fps = 60
+        self.speed: float = 2.0
         self.log: deque[str] = deque(maxlen=LOG_LINES)
 
     @property
@@ -98,7 +144,8 @@ class GameSession:
     # ── Start and stop ──────────────────────────────────────────────────────
 
     def start(self, scene: str, *, mode: str = "", renderer: str = "", size: tuple[int, int] = (1280, 720),
-              fresh: bool = False, reimport: bool = False, game_args: list[str] | None = None) -> bool:
+              fresh: bool = False, reimport: bool = False, game_args: list[str] | None = None,
+              seed: int | None = None) -> bool:
         """Starts the game. Returns whether a project that Godot had never seen was imported first."""
         self.stop()
         self.project = project = load_project(find_project(self._start_folder))
@@ -130,10 +177,14 @@ class GameSession:
                 ENV_PREFIX + "PORT": str(listener.getsockname()[1]), ENV_PREFIX + "TOKEN": token,
                 ENV_PREFIX + "MODE": mode, ENV_PREFIX + "SCENE": scene, ENV_PREFIX + "PROBE": project.probe,
             }
+            if seed is not None:
+                environment[ENV_PREFIX + "SEED"] = str(int(seed))
+            popen_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
             self._process = subprocess.Popen(command, cwd=project.root, env=environment, stdin=subprocess.DEVNULL,
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                             encoding="utf-8", errors="replace")
-            threading.Thread(target=self._read_log, args=(self._process,), daemon=True).start()
+                                             encoding="utf-8", errors="replace", **popen_kwargs)
+            self._log_thread = threading.Thread(target=self._read_log, args=(self._process,), daemon=True)
+            self._log_thread.start()
             try:
                 self._accept(listener, token, profile)
             except GameError:
@@ -167,7 +218,7 @@ class GameSession:
         """New assets and class names are unknown to a running game until Godot has imported them."""
         now, stamp = import_state(self.project.root), self.work_dir() / "imported"
         known = stamp.read_text(encoding="utf-8") if stamp.is_file() else ""
-        if not self.project.was_imported or (known and known != now):
+        if not self.project.was_imported or (known and known != now) or (not known and _needs_initial_import(self.project.root)):
             self._import(godot, strict=False)
         elif known:
             return
@@ -216,7 +267,7 @@ class GameSession:
         raise GameError("the game did not connect:\n" + self.tail(30))
 
     def stop(self) -> None:
-        process, connection = self._process, self._socket
+        process, connection, log_thread = self._process, self._socket, self._log_thread
         if process is not None and process.poll() is None:
             if connection is not None:
                 try:
@@ -231,9 +282,15 @@ class GameSession:
                 # Our own processes only: the console wrapper and the game behind it.
                 for pid in {self._game_pid, process.pid} - {0}:
                     _kill(pid)
+                try:
+                    process.wait(1.0)
+                except subprocess.TimeoutExpired:
+                    pass
         elif connection is not None:
             connection.close()
-        self._process, self._socket, self._game_pid = None, None, 0
+        if log_thread is not None:
+            log_thread.join(timeout=1.0)
+        self._process, self._socket, self._game_pid, self._log_thread = None, None, 0, None
 
     # ── Talking to the game ─────────────────────────────────────────────────
 
@@ -295,8 +352,11 @@ class GameSession:
 
     def _read_log(self, process: subprocess.Popen[str]) -> None:
         assert process.stdout is not None
-        for line in process.stdout:
-            self.log.append(line.rstrip())
+        try:
+            for line in process.stdout:
+                self.log.append(line.rstrip())
+        except (OSError, ValueError):
+            pass
 
     def tail(self, count: int) -> str:
         return "\n".join(list(self.log)[-count:])

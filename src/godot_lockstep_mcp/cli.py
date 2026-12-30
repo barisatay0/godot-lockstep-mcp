@@ -10,7 +10,7 @@ from pathlib import Path
 from . import __version__
 from .doctor import examine
 from .project import MODES, GameError, find_project
-from .scenario import FOLDER, Runner
+from .scenario import FOLDER, Runner, write_report
 from .server import serve
 from .session import GameSession
 from .setup import CLIENTS, set_up
@@ -49,21 +49,46 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--output", type=Path, help="folder for pictures and logs of failures")
     run.add_argument("--speed", type=float, help="game seconds per real second, 0 = as fast as possible")
     run.add_argument("--renderer", choices=RENDERERS, help="instead of the project's")
+    run.add_argument("--filter", help="only run project scenarios whose filename contains this text (case-insensitive)")
+    run.add_argument("--seed", type=int, help="fixed RNG seed passed to start")
+    run.add_argument("--report", type=Path, help="write a JUnit XML (.xml) or JSON (.json) report to this file")
     return parser
 
 
 def _run(start_folder: Path, arguments: argparse.Namespace) -> bool:
-    files = arguments.scenario or sorted((find_project(start_folder) / FOLDER).glob("*.json"))
-    if not files:
-        raise GameError(f"there is no scenario in the project's {FOLDER} folder; an agent saves one with save_scenario")
-    overrides = {key: value for key, value in (("speed", arguments.speed), ("renderer", arguments.renderer)) if value is not None}
+    if arguments.scenario:
+        files = list(arguments.scenario)
+        if hasattr(arguments, "project") or os.environ.get("GODOT_PROJECT"):
+            project_folder = start_folder
+        else:
+            try:
+                project_folder = find_project(start_folder)
+            except GameError:
+                project_folder = find_project(files[0].resolve().parent)
+    else:
+        project_folder = find_project(start_folder)
+        files = sorted((project_folder / FOLDER).glob("*.json"))
+        if not files:
+            raise GameError(f"there is no scenario in the project's {FOLDER} folder; an agent saves one with save_scenario")
+        if arguments.filter:
+            needle = arguments.filter.lower()
+            files = [path for path in files if needle in path.name.lower()]
+            if not files:
+                raise GameError(f"no scenario in {FOLDER} matches --filter {arguments.filter!r}")
+    overrides = {
+        key: value
+        for key, value in (("speed", arguments.speed), ("renderer", arguments.renderer), ("seed", arguments.seed))
+        if value is not None
+    }
     output = arguments.output or Path(tempfile.gettempdir()) / "godot-lockstep-mcp" / "failures"
-    session = GameSession(start_folder, profile="scenario-profile")
+    session = GameSession(project_folder, profile="scenario-profile")
     runner = Runner(session, lambda name, a: run_tool(session, name, a), output.resolve(), overrides)
     try:
         failed = [path.stem for path in files if not runner.run(path)]
     finally:
         session.stop()
+    if arguments.report:
+        write_report(arguments.report, runner.results)
     print(f"{len(files) - len(failed)} of {len(files)} scenarios passed" + (f"; failed: {', '.join(failed)}" if failed else ""))
     return not failed
 

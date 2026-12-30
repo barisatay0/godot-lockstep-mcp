@@ -14,6 +14,11 @@ func snapshot(tree: SceneTree) -> Dictionary:
 	if camera != null:
 		out["camera"] = {"path": str(camera.get_path()), "position": camera.global_position,
 				"rotation_deg": camera.global_rotation_degrees}
+	else:
+		var camera_2d: Camera2D = tree.root.get_camera_2d()
+		if camera_2d != null:
+			out["camera"] = {"path": str(camera_2d.get_path()), "position": camera_2d.global_position,
+					"zoom": camera_2d.zoom, "rotation_deg": camera_2d.rotation_degrees}
 	var player: Node = tree.get_first_node_in_group(&"player")
 	if player != null:
 		var found: Dictionary = {"path": str(player.get_path())}

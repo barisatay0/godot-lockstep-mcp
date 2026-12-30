@@ -28,6 +28,7 @@ var is_stepped: bool = true
 ## Nobody but the agent plays: the window leaves the keyboard and mouse to whoever works on this machine.
 var is_unattended: bool = true
 var target_scene: String = ""
+var host_scene_path: String = ""
 ## Frames per game second.
 var fps: int = 60
 var input: InputDriver = InputDriver.new()
@@ -86,6 +87,12 @@ func _ready() -> void:
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 	get_window().close_requested.connect(func() -> void: _is_closing = true)
 	get_tree().physics_frame.connect(_on_physics_frame)
+	var current: Node = get_tree().current_scene
+	if current != null:
+		host_scene_path = current.scene_file_path
+	var seed_text: String = _setting("SEED")
+	if not seed_text.is_empty() and seed_text.is_valid_int():
+		seed(seed_text.to_int())
 	ask_probe(&"open_scene", [get_tree(), target_scene])
 
 
@@ -177,6 +184,12 @@ func _hold_or_serve() -> void:
 	if is_stepped and Engine.get_process_frames() == _last_frame:
 		return
 	_last_frame = Engine.get_process_frames()
+	if _is_busy and not _is_closing:
+		_peer.poll()
+		if _peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+			_is_closing = true
+			get_tree().quit()
+			return
 	if is_unattended and not is_looking:
 		release_mouse()
 	if _frames_left > 0:

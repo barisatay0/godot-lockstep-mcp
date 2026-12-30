@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,12 @@ PLATFORMS = {
     "windows": ("Windows Desktop", ".exe"), "linux": ("Linux", ".x86_64"), "macos": ("macOS", ".zip"), "web": ("Web", ".html"),
 }
 """Name: Godot's own name for it, and the ending of the exported file."""
-_IMPORTED = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".hdr", ".exr", ".wav", ".ogg", ".mp3", ".ttf", ".otf", ".glb", ".gltf",
-             ".obj", ".fbx", ".blend", ".csv"}
+_IMPORTED = {
+    ".png", ".jpg", ".jpeg", ".webp", ".svg", ".hdr", ".exr", ".bmp", ".tga", ".dds", ".ktx", ".ktx2",
+    ".wav", ".ogg", ".mp3", ".ttf", ".otf", ".fnt", ".woff", ".woff2",
+    ".glb", ".gltf", ".obj", ".fbx", ".blend", ".dae", ".escn",
+    ".csv", ".po", ".mo", ".import",
+}
 _CLASS_LINES = re.compile(rb"^[^\n#]*\b(?:class_name|extends)\b[^\n]*", re.MULTILINE)
 
 
@@ -142,6 +147,27 @@ def run_godot(arguments: list[str], folder: Path, timeout: float, environment: d
 
 # ── The API of the installed version ────────────────────────────────────────
 
+def _clean_doc(text: str, limit: int = 240) -> str:
+    """Turns Godot XML BBCode into a single concise plain-text line."""
+    text = re.sub(r"\[codeblocks?\b[^\]]*\].*?\[/codeblocks?\]", " ", text, flags=re.DOTALL)
+    codes: list[str] = []
+
+    def _keep_code(match: re.Match[str]) -> str:
+        codes.append(f"`{match[1]}`")
+        return f"\x00{len(codes) - 1}\x00"
+
+    text = re.sub(r"\[code\](.*?)\[/code\]", _keep_code, text, flags=re.DOTALL)
+    text = re.sub(r"\[(?:param|member|method|signal|constant|enum|annotation|theme_item|constructor|operator)\s+([^\]]+)\]", r"\1", text)
+    text = re.sub(r"\[/?(?:b|i|u|s|kbd|center|url|color|font|img|gdscript|csharp)(?:=[^\]]*)?\]", "", text)
+    text = re.sub(r"\[([A-Za-z_@][\w.]*)\]", lambda m: {"lb": "[", "rb": "]"}.get(m[1], m[1]), text)
+    text = re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m[1])], text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        cut = text[: limit - 3].rsplit(" ", 1)[0]
+        text = (cut if len(cut) >= limit // 2 else text[: limit - 3]).rstrip(" ,;:") + "..."
+    return text
+
+
 class Docs:
     """Signatures as the installed engine knows them, so nothing is guessed from another version."""
 
@@ -149,14 +175,18 @@ class Docs:
         self._classes: dict[str, ElementTree.Element] = {}
 
     def look_up(self, query: str) -> str:
+        query = query.strip().strip("()")
+        if not re.search(r"\w", query):
+            return "give a class name (Timer), member (Timer.start) or search words"
         if not self._classes:
             self._load()
-        query = query.strip().strip("()")
         owner, _, member = query.rpartition(".")
         by_lower = {name.lower(): name for name in self._classes}
         if query.lower() in by_lower:
             return self._describe_class(by_lower[query.lower()])
         if owner.lower() in by_lower:
+            if not member:
+                return self._describe_class(by_lower[owner.lower()])
             found = self._find_member(by_lower[owner.lower()], member)
             if found:
                 return "\n".join(found)
@@ -166,11 +196,29 @@ class Docs:
     def _load(self) -> None:
         folder = temp_root() / "docs" / re.sub(r"[^\w.-]", "_", godot_version(find_godot()))
         if not (folder / "complete").is_file():
-            folder.mkdir(parents=True, exist_ok=True)
-            run_godot(["--headless", "--doctool", str(folder), "--quit"], folder, 120.0)
-            if not any(folder.rglob("Node.xml")):
-                raise GameError("Godot did not write its API reference; an editor build is needed")
-            (folder / "complete").touch()
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            staging = folder.parent / f".docs-tmp-{secrets.token_hex(6)}"
+            staging.mkdir(parents=True, exist_ok=True)
+            try:
+                run_godot(["--headless", "--doctool", str(staging), "--quit"], staging, 120.0)
+                if not any(staging.rglob("Node.xml")):
+                    raise GameError("Godot did not write its API reference; an editor build is needed")
+                (staging / "complete").touch()
+                try:
+                    os.replace(staging, folder)
+                except OSError:
+                    if not (folder / "complete").is_file():
+                        stale = folder.parent / f".docs-old-{secrets.token_hex(6)}"
+                        try:
+                            os.replace(folder, stale)
+                            os.replace(staging, folder)
+                        except OSError:
+                            if not (folder / "complete").is_file():
+                                raise
+                        finally:
+                            shutil.rmtree(stale, ignore_errors=True)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
         for file in folder.rglob("*.xml"):
             root = ElementTree.parse(file).getroot()
             if root.tag == "class":
@@ -183,12 +231,13 @@ class Docs:
             name = self._classes[name].get("inherits", "")
         return out
 
-    def _members(self, name: str) -> list[tuple[str, str]]:
-        """(name, line) of everything a class has itself."""
+    def _members(self, name: str) -> list[tuple[str, str, str]]:
+        """(name, line, raw_description) of everything a class has itself."""
         root, out = self._classes[name], []
         for item in root.iterfind("members/member"):
             default = f" = {item.get('default')}" if item.get("default") else ""
-            out.append((item.get("name", ""), f"var {item.get('name')}: {item.get('enum') or item.get('type')}{default}"))
+            desc = item.findtext("description") or item.text or ""
+            out.append((item.get("name", ""), f"var {item.get('name')}: {item.get('enum') or item.get('type')}{default}", desc))
         for tag, word in (("constructors/constructor", "new"), ("methods/method", "func"), ("signals/signal", "signal"),
                           ("annotations/annotation", ""), ("operators/operator", "")):
             for item in root.iterfind(tag):
@@ -197,17 +246,21 @@ class Docs:
                 back = item.find("return")
                 result = f" -> {back.get('enum') or back.get('type')}" if back is not None else ""
                 marks = f" [{item.get('qualifiers')}]" if item.get("qualifiers") else ""
-                out.append((item.get("name", ""), f"{word} {item.get('name')}({parameters}){result}{marks}".strip()))
+                desc = item.findtext("description") or ""
+                out.append((item.get("name", ""), f"{word} {item.get('name')}({parameters}){result}{marks}".strip(), desc))
         for item in root.iterfind("theme_items/theme_item"):
-            out.append((item.get("name", ""), f"theme {item.get('data_type')} {item.get('name')}: {item.get('type')}"))
+            desc = item.findtext("description") or item.text or ""
+            out.append((item.get("name", ""), f"theme {item.get('data_type')} {item.get('name')}: {item.get('type')}", desc))
         for item in root.iterfind("constants/constant"):
             group = f"{item.get('enum')}." if item.get("enum") else ""
-            out.append((item.get("name", ""), f"const {group}{item.get('name')} = {item.get('value')}"))
+            desc = item.findtext("description") or item.text or ""
+            out.append((item.get("name", ""), f"const {group}{item.get('name')} = {item.get('value')}", desc))
         return out
 
     def _describe_class(self, name: str) -> str:
         chain = self._ancestors(name)
-        lines = [" < ".join(chain), *(line for _, line in self._members(name))]
+        brief = _clean_doc(self._classes[name].findtext("brief_description") or "")
+        lines = [" < ".join(chain), *([brief] if brief else []), *(line for _, line, _ in self._members(name))]
         if len(lines) > MAX_DOC_LINES:
             lines = lines[:MAX_DOC_LINES] + [f"... {len(lines) - MAX_DOC_LINES} more; ask for {name}.<part of a name>"]
         children = sorted(child for child, root in self._classes.items() if root.get("inherits") == name)
@@ -219,14 +272,21 @@ class Docs:
 
     def _find_member(self, name: str, member: str) -> list[str]:
         """Exact matches in the class or what it inherits, else everything that contains the word."""
-        every = [(owner, own, line) for owner in self._ancestors(name) for own, line in self._members(owner)]
-        exact = [f"{owner}: {line}" for owner, own, line in every if own == member]
-        return exact or [f"{owner}: {line}" for owner, own, line in every if member.lower() in own.lower()][:MAX_HITS]
+        every = [(owner, own, line, desc) for owner in self._ancestors(name) for own, line, desc in self._members(owner)]
+        exact = [(owner, line, desc) for owner, own, line, desc in every if own == member]
+        if exact:
+            out: list[str] = []
+            for owner, line, desc in exact:
+                out.append(f"{owner}: {line}")
+                if len(exact) <= 3 and (clean := _clean_doc(desc)):
+                    out.append(f"  — {clean}")
+            return out
+        return [f"{owner}: {line}" for owner, own, line, _ in every if member.lower() in own.lower()][:MAX_HITS]
 
     def _search(self, query: str) -> str:
         words = query.lower().split()
         classes = [name for name in self._classes if all(word in name.lower() for word in words)]
-        found = [(own.lower() != query.lower(), f"{name}: {line}") for name in self._classes for own, line in self._members(name)
+        found = [(own.lower() != query.lower(), f"{name}: {line}") for name in self._classes for own, line, _ in self._members(name)
                  if words and all(word in own.lower() for word in words)]
         members = [line for _, line in sorted(found, key=lambda hit: hit[0])]  # Exact names first.
         lines = (["classes: " + ", ".join(sorted(classes, key=len)[:MAX_HITS])] if classes else []) + members[:MAX_HITS]
@@ -240,6 +300,8 @@ class Docs:
 def export(root: Path, platform: str, is_debug: bool) -> dict[str, Any]:
     """Builds the game into build/<platform>/. Uses the project's own preset for the platform if there is one."""
     platform = platform or {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    if platform not in PLATFORMS:
+        raise GameError(f"unknown platform '{platform}'; use one of: {', '.join(PLATFORMS)}")
     godot_name, ending = PLATFORMS[platform]
     presets = root / "export_presets.cfg"
     text = presets.read_text(encoding="utf-8") if presets.is_file() else ""
@@ -247,23 +309,36 @@ def export(root: Path, platform: str, is_debug: bool) -> dict[str, Any]:
     is_new = not preset
     if is_new:
         preset = f"{PRESET_NAME} {platform}"
-        number = len(re.findall(r"^\[preset\.\d+\]", text, re.M))
+        number = max((int(m) for m in re.findall(r"^\[preset\.(\d+)\]", text, re.M)), default=-1) + 1
         presets.write_bytes((text + _new_preset(number, preset, godot_name, root)).encode("utf-8"))
     name = re.search(r'^config/name="(.*)"', (root / "project.godot").read_text(encoding="utf-8"), re.M)
     stem = "index" if platform == "web" else re.sub(r"[^\w-]+", "_", name[1] if name else "").strip("_") or "game"
     target = root / "build" / platform / (stem + ending)
     target.parent.mkdir(parents=True, exist_ok=True)
+    (root / "build" / ".gdignore").touch()
     (target.parent / ".gdignore").touch()  # Or Godot would import the exported files into the project.
-    before = target.stat().st_mtime_ns if target.is_file() else 0
-    output, code = run_godot(["--headless", "--path", str(root), "--export-debug" if is_debug else "--export-release", preset,
-                              str(target)], root, EXPORT_TIMEOUT_S)
+    backup: Path | None = None
+    if target.is_file():
+        backup = target.with_name(f".{target.name}.{secrets.token_hex(4)}.bak")
+        os.replace(target, backup)
+    try:
+        output, code = run_godot(["--headless", "--path", str(root), "--export-debug" if is_debug else "--export-release", preset,
+                                  str(target)], root, EXPORT_TIMEOUT_S)
+    except BaseException:
+        if backup and backup.is_file():
+            os.replace(backup, target)
+        raise
     problems = _export_problems(output)
-    if code != 0 or not target.is_file() or target.stat().st_mtime_ns == before:
+    if code != 0 or not target.is_file():
+        if backup and backup.is_file():
+            os.replace(backup, target)
         hint = ""
         if "template" in output.lower():
             hint = ("\nGodot's export templates are missing. Ask the person to install them in the editor: "
                     "Editor > Manage Export Templates > Download and Install (about 1 GB).")
         raise GameError(f"the export failed (exit {code}):\n" + "\n".join(problems[:20] or output.splitlines()[-15:]) + hint)
+    if backup:
+        backup.unlink(missing_ok=True)
     files = {str(file.relative_to(root).as_posix()): file.stat().st_size for file in sorted(target.parent.iterdir())
              if file.is_file() and file.name != ".gdignore"}
     result: dict[str, Any] = {"exported": target.relative_to(root).as_posix(), "files": files}
@@ -293,7 +368,14 @@ def _preset_for(text: str, godot_name: str) -> str:
 
 def _new_preset(number: int, name: str, godot_name: str, root: Path) -> str:
     config = root / "godot_lockstep.json"
-    probe = json.loads(config.read_text(encoding="utf-8")).get("probe", "") if config.is_file() else ""
+    probe = ""
+    if config.is_file():
+        try:
+            data = json.loads(config.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("probe"), str):
+                probe = data["probe"]
+        except (OSError, json.JSONDecodeError):
+            pass
     left_out = ", ".join(["godot_lockstep.json", "lockstep/*", *([probe.removeprefix("res://")] if probe else [])])
     options = {"Windows Desktop": "binary_format/embed_pck=true\n", "Linux": "binary_format/embed_pck=true\n",
                "macOS": 'application/bundle_identifier="com.example.game"\n', "Web": "variant/thread_support=false\n"}[godot_name]

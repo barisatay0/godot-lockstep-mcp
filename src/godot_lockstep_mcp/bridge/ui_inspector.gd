@@ -43,9 +43,10 @@ func find_control(target: String) -> Control:
 	if target.begins_with(ID_PREFIX) and target.trim_prefix(ID_PREFIX).is_valid_int():
 		var known: Variant = instance_from_id(int(_by_id.get(target.trim_prefix(ID_PREFIX).to_int(), 0)))
 		var by_id: Control = known as Control
-		return by_id if by_id != null and by_id.is_visible_in_tree() else null
+		return by_id if by_id != null and by_id.is_visible_in_tree() and _is_viewport_visible(by_id) else null
 	if target.begins_with("/root"):
-		return root.get_node_or_null(target) as Control
+		var by_path: Control = root.get_node_or_null(target) as Control
+		return by_path if by_path != null and by_path.is_visible_in_tree() and _is_viewport_visible(by_path) else null
 	var best: Control = null
 	var best_score: int = 0
 	for control: Control in _visible_controls():
@@ -53,7 +54,8 @@ func find_control(target: String) -> Control:
 		if not _matches(control, text, target):
 			continue
 		var is_exact: bool = target.to_lower() in [text.to_lower(), str(control.name).to_lower(), _hint_of(control).to_lower()]
-		var score: int = 1 + (4 if is_pressable(control) else 0) + (2 if is_exact else 0)
+		var is_disabled: bool = control is BaseButton and (control as BaseButton).disabled
+		var score: int = 1 + (8 if is_pressable(control) else 0) + (4 if is_exact else 0) + (0 if is_disabled else 2)
 		if score > best_score:
 			best = control
 			best_score = score
@@ -107,7 +109,8 @@ static func centre_of(control: Control) -> Vector2:
 
 static func is_pressable(control: Control) -> bool:
 	return control is BaseButton or control is LineEdit or control is TextEdit or control is Slider \
-			or control is ItemList or control is TabBar
+			or control is ItemList or control is TabBar or control is SpinBox or control is Tree \
+			or control is MenuBar
 
 
 ## The text a player reads on it. Empty for an empty field; see [method _hint_of].
@@ -115,6 +118,18 @@ static func text_of(control: Control) -> String:
 	if control is LineEdit:
 		var edit: LineEdit = control as LineEdit
 		return SECRET_TEXT if edit.secret and not edit.text.is_empty() else edit.text
+	if control is RichTextLabel:
+		var parsed: String = (control as RichTextLabel).get_parsed_text().strip_edges()
+		return parsed if not parsed.is_empty() else control.tooltip_text
+	if control is TabBar:
+		var bar: TabBar = control as TabBar
+		var titles: PackedStringArray = PackedStringArray()
+		for i: int in bar.tab_count:
+			if not bar.is_tab_hidden(i):
+				var title: String = bar.get_tab_title(i).strip_edges()
+				if not title.is_empty():
+					titles.append(control.tr(title))
+		return " | ".join(titles) if not titles.is_empty() else control.tooltip_text
 	for property: StringName in [&"text", &"title"]:
 		if property in control:
 			var text: String = str(control.get(property)).strip_edges()
@@ -126,6 +141,12 @@ static func text_of(control: Control) -> String:
 		for label: Node in control.find_children("*", "Label", true, false):
 			if (label as Label).is_visible_in_tree() and not (label as Label).text.is_empty():
 				parts.append(control.tr((label as Label).text))
+		if parts.is_empty():
+			for rich: Node in control.find_children("*", "RichTextLabel", true, false):
+				var rich_label: RichTextLabel = rich as RichTextLabel
+				var rich_text: String = rich_label.get_parsed_text().strip_edges()
+				if rich_label.is_visible_in_tree() and not rich_text.is_empty():
+					parts.append(rich_text)
 		if not parts.is_empty():
 			return " · ".join(parts)
 	return control.tooltip_text
@@ -182,13 +203,43 @@ func _visible_controls() -> Array[Control]:
 	var out: Array[Control] = []
 	for node: Node in root.find_children("*", "Control", true, false):
 		var control: Control = node as Control
-		if not control.is_visible_in_tree() or control.size.x < 1.0 or control.size.y < 1.0:
+		if not _is_control_visible(control):
 			continue
-		if control.get_global_transform_with_canvas().get_scale().is_zero_approx() or _opacity(control) < 0.05:
-			continue
-		if control.get_viewport().get_visible_rect().intersects(_rect_of(control)) or _scroll_of(control) != null:
-			out.append(control)
+		out.append(control)
+		if control is TabContainer:
+			var tab_bar: TabBar = (control as TabContainer).get_tab_bar()
+			if tab_bar != null and _is_control_visible(tab_bar) and not (tab_bar in out):
+				out.append(tab_bar)
 	return out
+
+
+static func _is_control_visible(control: Control) -> bool:
+	if not control.is_visible_in_tree() or not _is_viewport_visible(control):
+		return false
+	if control.size.x < 1.0 or control.size.y < 1.0:
+		return false
+	if control.get_global_transform_with_canvas().get_scale().is_zero_approx() or _opacity(control) < 0.05:
+		return false
+	return control.get_viewport().get_visible_rect().intersects(_rect_of(control)) or _scroll_of(control) != null
+
+
+static func _is_viewport_visible(control: Control) -> bool:
+	var viewport: Viewport = control.get_viewport()
+	while viewport is SubViewport:
+		var parent: Node = viewport.get_parent()
+		while parent != null:
+			if parent is CanvasItem:
+				if not (parent as CanvasItem).is_visible_in_tree():
+					return false
+				break
+			if parent is SubViewport:
+				break
+			parent = parent.get_parent()
+		var next_viewport: Viewport = viewport.get_parent().get_viewport() if viewport.get_parent() != null else null
+		if next_viewport == viewport:
+			break
+		viewport = next_viewport
+	return true
 
 
 static func _scroll_of(control: Control) -> ScrollContainer:

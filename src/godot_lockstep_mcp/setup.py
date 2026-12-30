@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,9 @@ CLIENTS = {
     "claude": (".mcp.json", "mcpServers"),
     "cursor": (".cursor/mcp.json", "mcpServers"),
     "vscode": (".vscode/mcp.json", "servers"),
+    "gemini": (".gemini/settings.json", "mcpServers"),
+    "roo": (".roo/mcp.json", "mcpServers"),
+    "windsurf": (".windsurf/mcp.json", "mcpServers"),
 }
 """Client: its settings file in a project, and the key that holds the servers."""
 PROBE_PATH = "tools/lockstep_probe.gd"
@@ -28,7 +32,7 @@ def server_entry(is_local: bool) -> dict[str, Any]:
         source = f"git+{REPOSITORY}@v{__version__}"
         return {"command": "uvx", "args": ["--from", source, "godot-lockstep-mcp"]}
     package = Path(__file__).resolve().parent
-    return {"command": "py" if os.name == "nt" else "python3", "args": ["-m", package.name],
+    return {"command": sys.executable, "args": ["-m", package.name],
             "env": {"PYTHONPATH": package.parent.as_posix()}}
 
 
@@ -42,14 +46,14 @@ def uses_network(root: Path) -> bool:
     return False
 
 
-def _read(path: Path) -> dict[str, Any]:
+def _read(path: Path, is_local: bool = False) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
         content = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
     except json.JSONDecodeError as error:
         raise GameError(f"{path} is not plain JSON ({error}), so it was left alone. Add this server yourself:\n"
-                        + json.dumps({SERVER_NAME: server_entry(False)}, indent=2)) from error
+                        + json.dumps({SERVER_NAME: server_entry(is_local)}, indent=2)) from error
     if not isinstance(content, dict):
         raise GameError(f"{path} does not hold an object, so it was left alone")
     return content
@@ -63,7 +67,7 @@ def _write(path: Path, content: dict[str, Any]) -> None:
 def connect(root: Path, client: str, is_local: bool) -> str:
     """Puts the server into the client's settings; what somebody added to its env stays."""
     name, key = CLIENTS[client]
-    settings = _read(root / name)
+    settings = _read(root / name, is_local)
     servers = settings.setdefault(key, {})
     if not isinstance(servers, dict):
         raise GameError(f"{name}: '{key}' does not hold an object, so it was left alone")
